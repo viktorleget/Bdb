@@ -1,0 +1,609 @@
+441830Вот исходный скрипт в его первоначальном виде (вернул всё к началу, как было до добавления новых скинов):
+
+```lua
+-- ==========================================
+-- XENO HUB PRO  |  НОВЫЙ ИНТЕРФЕЙС
+-- Сайдбар [MAIN / GAMES / SYSTEM] -> страницы игр -> под-вкладки
+-- Чекбоксы, слайдеры, выпадающие списки
+-- + Всплывающие уведомления (toast)
+-- + Верхняя инфо-панель (Текущий | Игра | FPS | Пинг)
+-- + Skeleton ESP (цвет по теме) + ГОЛОВА (круг)
+-- + 2D Box ESP в стиле CS: рамка / имя сверху / полоса HP слева
+-- + Переработанный Team Check (Teams / атрибуты / value-объекты + диагностика)
+-- ==========================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
+local TweenService = game:GetService("TweenService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local HttpService = game:GetService("HttpService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local CoreGui = game:GetService("CoreGui")
+local Stats = game:GetService("Stats")
+
+local player = Players.LocalPlayer
+local camera = Workspace.CurrentCamera
+
+-- Защита от демки (Stream Proof / CoreGui)
+local targetParent = player:WaitForChild("PlayerGui")
+local coreGuiSuccess, _ = pcall(function() return CoreGui end)
+if coreGuiSuccess and CoreGui then
+    targetParent = CoreGui
+end
+
+local existingGui = targetParent:FindFirstChild("BeautifulControlGui")
+if existingGui then
+    existingGui:Destroy()
+end
+local existingSkeletonGui = targetParent:FindFirstChild("XenoSkeletonGui")
+if existingSkeletonGui then
+    existingSkeletonGui:Destroy()
+end
+
+-- ==========================================
+-- СОСТОЯНИЯ (STATE)
+-- ==========================================
+local state = {
+    flying = false,
+    invisible = false,
+    lyingDown = false,
+    flingActive = false,
+    blurActive = false,
+    minimized = false,
+    noclip = false,
+    cursorUnlocked = false,
+    speedhackActive = false,
+    highJump = false,
+    platformActive = false,
+    currentThemeIndex = 1,
+    currentAnimIndex = 1,
+    currentTab = "Rivals", -- стартовая страница (как на макете)
+
+    -- Скорости и прыжки
+    walkSpeedVal = 64,
+    jumpPowerVal = 120,
+    flySpeed = 60,
+
+    -- Визуалы
+    snowActive = false,
+    shadersActive = false,
+    chinaHat = false,
+    trailActive = false,
+    ghostTrail = false,
+    orbitSpheres = false,
+    rainbowChar = false,
+    hudTopBar = true, -- верхняя инфо-панель
+
+    -- Rivals & Combat
+    rivalsAimbot = false,
+    rivalsThirdPerson = false,
+    rivalsNoRecoil = false,
+    rivalsHitboxActive = false,
+    rivalsEspActive = false,
+    rivalsSkeletonEsp = false,
+    rivalsTriggerbot = false,
+    triggerKatanaCheck = true,
+    triggerDelay = 0.02,
+    teamCheck = true,
+    silentAim = false, -- только интерфейс (логики в скрипте нет)
+    wallbang = false,  -- только интерфейс (логики в скрипте нет)
+    skinChanger = false, -- смена скинов оружия (клиентская)
+
+    -- Doors
+    doorsFullbright = false,
+    doorsSpeedBoost = false,
+    doorsEspItems = false,
+    doorsEspMonsters = false,
+    doorsBypassSeek = false,
+    doorsInstantInteract = false,
+
+    -- Jailbreak
+    antiRagdoll = false,
+    vehicleFlying = false,
+    carSpeedActive = false,
+
+    -- 99 Nights
+    autoChop = false,
+    autoCollect = false,
+    autoEat = false,
+    killAura99 = false,
+
+    -- Grow a Garden 2
+    gag2AutoHarvest = false,
+    gag2AutoPlant = false,
+    gag2AutoSell = false,
+
+    -- Keyboard Escape
+    keyGodModeActive = false,
+    keyAutoWinActive = false,
+    keyAutoCollectSweets = false,
+
+    -- Настройки ESP
+    espConfig = {
+        showBox = true,          -- рамка вокруг игрока
+        boxThemeColor = false,   -- false = белая рамка (как на референсе), true = цвет темы
+        showFill = true,         -- лёгкая заливка внутри рамки
+        showNames = true,        -- плашка с ником над рамкой
+        useRealName = false,     -- false = DisplayName, true = настоящий ник (Username)
+        showHealthBar = true,    -- вертикальная полоса HP слева
+        showWeapon = false,      -- оружие под рамкой
+        showDistance = false,    -- дистанция под рамкой
+        showHighlight = false,   -- заливка Highlight
+        espScale = 0.7,          -- размер текста
+        skeletonThickness = 1.5
+    },
+
+    -- Настройки Aimbot
+    aimbotConfig = {
+        aimPart = "Head",
+        fov = 320,
+        smoothness = 0.35
+    },
+
+    -- Настройки Skin Changer (оружие)
+    skinConfig = {
+        skin = "Gold",           -- скин для "Все оружие"
+        perWeapon = {},          -- [название оружия] = ключ скина (перекрывает общий)
+        editWeapon = "All",      -- какое оружие сейчас выбрано в списке
+        affectArms = false,      -- красить и руки вьюмодели
+        character = true,        -- красить оружие на персонаже (третье лицо)
+        animSpeed = 1,           -- скорость анимированных скинов
+        customTexture = "",      -- ID картинки для скина "Своя текстура"
+    },
+}
+
+local config = {
+    rivalsHitboxSize = 5,
+}
+
+local keybinds = {}
+local heldBinds = {}
+local waitingForBindKey = nil
+
+local CONFIG_FOLDER = "XenoHub_Configs"
+local selectedConfig = "default"
+
+local isKeyDownVK = iskeydown or iskeypressed or (type(input) == "table" and input.iskeydown)
+local lastM4State = false
+local lastM5State = false
+
+local function getBindLabel(bind)
+    if not bind then return "[-]" end
+    if typeof(bind) == "EnumItem" then
+        if bind.EnumType == Enum.KeyCode then
+            return "[" .. bind.Name .. "]"
+        elseif bind.EnumType == Enum.UserInputType then
+            if bind == Enum.UserInputType.MouseButton2 then
+                return "[M2]"
+            elseif bind == Enum.UserInputType.MouseButton3 then
+                return "[M3]"
+            else
+                return "[" .. bind.Name .. "]"
+            end
+        end
+    elseif typeof(bind) == "string" then
+        if bind == "MouseButton4" then return "[M4]" end
+        if bind == "MouseButton5" then return "[M5]" end
+        return "[" .. bind .. "]"
+    end
+    return "[-]"
+end
+
+local active = {
+    bodyVelocity = nil,
+    bodyGyro = nil,
+    vehicleBV = nil,
+    vehicleBG = nil,
+    snowEmitterPart = nil,
+    shaderEffects = {},
+    flingSpin = nil,
+    platformPart = nil,
+    platformY = nil,
+    chinaHatPart = nil,
+    trail = nil,
+    trailAtt0 = nil,
+    trailAtt1 = nil,
+    orbitParts = {},
+    doorsItemHighlights = {},
+    doorsMonsterHighlights = {}
+}
+
+local connections = {}
+local callbacks = {}
+
+local themes = {
+    {
+        Name = "Cyber Violet",
+        Bg = Color3.fromRGB(13, 13, 18),
+        Sidebar = Color3.fromRGB(18, 18, 25),
+        Card = Color3.fromRGB(24, 24, 34),
+        Border = Color3.fromRGB(48, 42, 75),
+        Text = Color3.fromRGB(240, 240, 255),
+        SubText = Color3.fromRGB(150, 145, 175),
+        Accent = Color3.fromRGB(150, 85, 255),
+        AccentLight = Color3.fromRGB(185, 135, 255)
+    },
+    {
+        Name = "Neon Synth",
+        Bg = Color3.fromRGB(9, 13, 19),
+        Sidebar = Color3.fromRGB(14, 20, 29),
+        Card = Color3.fromRGB(18, 26, 38),
+        Border = Color3.fromRGB(30, 58, 85),
+        Text = Color3.fromRGB(225, 245, 255),
+        SubText = Color3.fromRGB(120, 165, 195),
+        Accent = Color3.fromRGB(0, 230, 255),
+        AccentLight = Color3.fromRGB(115, 245, 255)
+    },
+    {
+        Name = "Midnight Gold",
+        Bg = Color3.fromRGB(14, 14, 15),
+        Sidebar = Color3.fromRGB(20, 20, 22),
+        Card = Color3.fromRGB(26, 26, 30),
+        Border = Color3.fromRGB(55, 50, 42),
+        Text = Color3.fromRGB(250, 250, 250),
+        SubText = Color3.fromRGB(165, 160, 150),
+        Accent = Color3.fromRGB(255, 160, 30),
+        AccentLight = Color3.fromRGB(255, 195, 90)
+    },
+    {
+        Name = "Emerald Matrix",
+        Bg = Color3.fromRGB(10, 15, 12),
+        Sidebar = Color3.fromRGB(14, 22, 18),
+        Card = Color3.fromRGB(18, 30, 24),
+        Border = Color3.fromRGB(30, 75, 50),
+        Text = Color3.fromRGB(230, 255, 240),
+        SubText = Color3.fromRGB(130, 180, 150),
+        Accent = Color3.fromRGB(0, 255, 128),
+        AccentLight = Color3.fromRGB(100, 255, 180)
+    },
+    {
+        Name = "Blood Moon",
+        Bg = Color3.fromRGB(15, 10, 10),
+        Sidebar = Color3.fromRGB(22, 14, 14),
+        Card = Color3.fromRGB(30, 18, 18),
+        Border = Color3.fromRGB(75, 30, 30),
+        Text = Color3.fromRGB(255, 230, 230),
+        SubText = Color3.fromRGB(180, 130, 130),
+        Accent = Color3.fromRGB(255, 50, 50),
+        AccentLight = Color3.fromRGB(255, 120, 120)
+    }
+}
+
+local ui = {
+    tabs = {},            -- ScrollingFrame'ы со строками (ui.tabs.Main, ui.tabs.RivalsCombat ...)
+    pages = {},           -- страницы (holder, title, под-вкладки)
+    navItems = {},        -- кнопки сайдбара
+    switches = {},        -- функции отрисовки чекбоксов по stateKey
+    bindButtons = {},
+    configItems = {},
+    settingUpdaters = {}  -- обновление слайдеров/списков после загрузки конфига
+}
+
+local sliderDrag = nil -- функция текущего перетаскиваемого слайдера
+local COLOR_DANGER = Color3.fromRGB(255, 80, 80)
+
+-- ==========================================
+-- РЕЕСТР ТЕМ (каждый элемент сам знает, как перекрашиваться)
+-- ==========================================
+local themed = {}
+local selectionFns = {}
+
+local function paint(obj, props, instant)
+    if instant then
+        for k, v in pairs(props) do obj[k] = v end
+    else
+        TweenService:Create(obj, TweenInfo.new(0.2), props):Play()
+    end
+end
+
+local function bindTheme(fn)
+    table.insert(themed, fn)
+    fn(themes[state.currentThemeIndex], true)
+end
+
+-- то же самое, но вызывается ещё и при смене страницы/под-вкладки
+local function bindSelection(fn)
+    table.insert(themed, fn)
+    table.insert(selectionFns, fn)
+    fn(themes[state.currentThemeIndex], true)
+end
+
+local function refreshSelection()
+    local theme = themes[state.currentThemeIndex]
+    for _, fn in ipairs(selectionFns) do pcall(fn, theme, false) end
+end
+
+local function applyTheme()
+    local theme = themes[state.currentThemeIndex]
+    for _, fn in ipairs(themed) do
+        local ok, err = pcall(fn, theme, false)
+        if not ok then warn("[XenoHub] theme: " .. tostring(err)) end
+    end
+    if active.trail then
+        active.trail.Color = ColorSequence.new(theme.Accent)
+    end
+end
+
+local orderCounters = setmetatable({}, {__mode = "k"})
+local function place(obj, parent)
+    orderCounters[parent] = (orderCounters[parent] or 0) + 1
+    obj.LayoutOrder = orderCounters[parent]
+    obj.Parent = parent
+end
+
+-- ==========================================
+-- УВЕДОМЛЕНИЯ (TOAST)
+-- ==========================================
+local NOTIFY = {
+    width = 340,      -- ширина колонки
+    height = 36,      -- высота одной плашки
+    margin = 16,      -- отступ от края экрана
+    gap = 6,          -- расстояние между плашками
+    maxVisible = 5,   -- максимум на экране
+    time = 3,         -- время показа по умолчанию (сек)
+}
+
+local featureNames = {}   -- stateKey -> название функции для текста уведомления
+local toastHolder = nil
+local toastList = {}      -- активные уведомления по порядку
+local toastByKey = {}     -- key -> уведомление
+local toastCounter = 0
+
+local function getToastHolder()
+    local gui = ui.screenGui
+    if not gui or not gui.Parent then return nil end
+    if toastHolder and toastHolder.Parent == gui then return toastHolder end
+
+    -- Позиция: правый нижний угол.
+    -- Чтобы вывести сверху: AnchorPoint (1,0), Position (1,-margin,0,margin),
+    -- VerticalAlignment = Top
+    local holder = Instance.new("Frame")
+    holder.Name = "Toasts"
+    holder.AnchorPoint = Vector2.new(1, 1)
+    holder.Position = UDim2.new(1, -NOTIFY.margin, 1, -NOTIFY.margin)
+    holder.Size = UDim2.new(0, NOTIFY.width, 1, -NOTIFY.margin * 2)
+    holder.BackgroundTransparency = 1
+    holder.ZIndex = 100
+    holder.Parent = gui
+
+    local layout = Instance.new("UIListLayout")
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.VerticalAlignment = Enum.VerticalAlignment.Bottom
+    layout.HorizontalAlignment = Enum.HorizontalAlignment.Right
+    layout.Padding = UDim.new(0, NOTIFY.gap)
+    layout.Parent = holder
+
+    toastHolder = holder
+    return holder
+end
+
+local function toastColor(kind, theme)
+    if kind == "error" then return COLOR_DANGER end
+    if kind == "warn" then return Color3.fromRGB(255, 190, 60) end
+    if kind == "off" then return theme.SubText end
+    return theme.Accent -- nil / "on" / любое другое
+end
+
+local function dismissToast(data)
+    if data.dead then return end
+    data.dead = true
+    if data.key and toastByKey[data.key] == data then
+        toastByKey[data.key] = nil
+    end
+    local idx = table.find(toastList, data)
+    if idx then table.remove(toastList, idx) end
+
+    TweenService:Create(data.toast, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+        Position = UDim2.new(1, 30, 0, 0),
+        GroupTransparency = 1
+    }):Play()
+
+    task.delay(0.25, function()
+        if not data.wrapper.Parent then return end
+        TweenService:Create(data.wrapper, TweenInfo.new(0.15, Enum.EasingStyle.Quad), {
+            Size = UDim2.new(1, 0, 0, 0)
+        }):Play()
+        task.delay(0.17, function() data.wrapper:Destroy() end)
+    end)
+end
+
+-- notify(текст, тип, секунды, ключ)
+--   тип:   nil / "on" = цвет темы, "off" = серый, "warn" = жёлтый, "error" = красный
+--   ключ:  необязательный; плашка с тем же ключом обновляется на месте
+local function notify(text, kind, duration, key)
+    local holder = getToastHolder()
+    if not holder then return end
+
+    local theme = themes[state.currentThemeIndex]
+    duration = duration or NOTIFY.time
+
+    local function schedule(data)
+        data.token = data.token + 1
+        local token = data.token
+        task.delay(duration, function()
+            if data.token == token then dismissToast(data) end
+        end)
+    end
+
+    -- обновить уже показанное уведомление с тем же ключом
+    local existing = key and toastByKey[key]
+    if existing and not existing.dead and existing.wrapper.Parent then
+        existing.label.Text = text
+        existing.bar.BackgroundColor3 = toastColor(kind, theme)
+        schedule(existing)
+        return
+    end
+
+    toastCounter = toastCounter + 1
+
+    -- обёртка занимает место в списке, плашка внутри анимируется
+    local wrapper = Instance.new("Frame")
+    wrapper.Name = "Toast"
+    wrapper.Size = UDim2.new(1, 0, 0, NOTIFY.height)
+    wrapper.BackgroundTransparency = 1
+    wrapper.LayoutOrder = toastCounter
+    wrapper.Parent = holder
+
+    -- CanvasGroup: скругление обрезает полоску слева, GroupTransparency гасит всё разом
+    local toast = Instance.new("CanvasGroup")
+    toast.Name = "Card"
+    toast.AnchorPoint = Vector2.new(1, 0)
+    toast.Position = UDim2.new(1, NOTIFY.width + 40, 0, 0)
+    toast.Size = UDim2.new(0, 0, 1, 0)
+    toast.AutomaticSize = Enum.AutomaticSize.X
+    toast.BackgroundColor3 = theme.Card
+    toast.BorderSizePixel = 0
+    toast.GroupTransparency = 1
+    toast.Parent = wrapper
+    Instance.new("UICorner", toast).CornerRadius = UDim.new(0, 8)
+
+    local limit = Instance.new("UISizeConstraint", toast)
+    limit.MaxSize = Vector2.new(NOTIFY.width, math.huge)
+
+    local layout = Instance.new("UIListLayout", toast)
+    layout.FillDirection = Enum.FillDirection.Horizontal
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.VerticalAlignment = Enum.VerticalAlignment.Center
+
+    local bar = Instance.new("Frame")
+    bar.Name = "Bar"
+    bar.Size = UDim2.new(0, 4, 1, 0)
+    bar.BackgroundColor3 = toastColor(kind, theme)
+    bar.BorderSizePixel = 0
+    bar.LayoutOrder = 1
+    bar.Parent = toast
+
+    local label = Instance.new("TextLabel")
+    label.Name = "Text"
+    label.Size = UDim2.new(0, 0, 1, 0)
+    label.AutomaticSize = Enum.AutomaticSize.X
+    label.BackgroundTransparency = 1
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = 12
+    label.TextColor3 = theme.Text
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Text = text
+    label.LayoutOrder = 2
+    label.Parent = toast
+
+    local pad = Instance.new("UIPadding", label)
+    pad.PaddingLeft = UDim.new(0, 12)
+    pad.PaddingRight = UDim.new(0, 16)
+
+    local data = {
+        wrapper = wrapper, toast = toast, label = label, bar = bar,
+        key = key, token = 0, dead = false
+    }
+    table.insert(toastList, data)
+    if key then toastByKey[key] = data end
+
+    -- лишние (самые старые) убираем
+    while #toastList > NOTIFY.maxVisible do
+        dismissToast(toastList[1])
+    end
+
+    TweenService:Create(toast, TweenInfo.new(0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+        Position = UDim2.new(1, 0, 0, 0),
+        GroupTransparency = 0
+    }):Play()
+
+    schedule(data)
+end
+
+-- ==========================================
+-- ХЕЛПЕРЫ
+-- ==========================================
+local function cleanupConnection(name)
+    if connections[name] then
+        if typeof(connections[name]) == "RBXScriptConnection" then
+            connections[name]:Disconnect()
+        else
+            pcall(task.cancel, connections[name])
+        end
+        connections[name] = nil
+    end
+end
+
+local function getCharacterElements()
+    local char = player.Character
+    if not char then return nil, nil, nil end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    return char, hrp, hum
+end
+
+-- ==========================================
+-- TEAM CHECK
+-- Команда определяется по нескольким источникам (по порядку):
+--   1) стандартные Roblox Teams (player.Team)
+--   2) TeamColor без объекта Team (Neutral = false)
+--   3) атрибуты / Value-объекты игрока, в имени которых есть "team"
+--   4) то же самое на персонаже
+-- Если команду не удалось определить (FFA, дуэли) - игрок считается врагом.
+-- ==========================================
+local TEAM_IGNORE = {"kill", "death", "score", "point", "damage", "assist", "rank", "elo", "win", "streak", "stat"}
+local TEAM_CACHE_TTL = 0.3 -- сек; чтобы не опрашивать атрибуты десятки раз за кадр
+local teamCache = {}       -- [Player] = {key, time}
+
+local function isTeamField(name)
+    local n = name:lower()
+    if not n:find("team") then return false end
+    for _, bad in ipairs(TEAM_IGNORE) do
+        if n:find(bad, 1, true) then return false end
+    end
+    return true
+end
+
+-- строка-ключ из атрибутов и Value-объектов с "team" в имени (или nil)
+local function collectTeamInfo(inst)
+    local parts = {}
+
+    local ok, attrs = pcall(function() return inst:GetAttributes() end)
+    if ok and type(attrs) == "table" then
+        for name, v in pairs(attrs) do
+            if isTeamField(name) then
+                table.insert(parts, "@" .. name .. "=" .. tostring(v))
+            end
+        end
+    end
+
+    for _, child in ipairs(inst:GetChildren()) do
+        if child:IsA("ValueBase") and isTeamField(child.Name) then
+            table.insert(parts, "$" .. child.Name .. "=" .. tostring(child.Value))
+        end
+    end
+
+    if #parts == 0 then return nil end
+    table.sort(parts)
+    return table.concat(parts, ";")
+end
+
+local function computeTeamKey(p)
+    -- 1) Roblox Teams
+    local team = p.Team
+    if team then return "team:" .. team.Name end
+
+    -- 2) TeamColor выставлен, но объекта Team нет
+    if p.Neutral == false then return "color:" .. tostring(p.TeamColor) end
+
+    -- 3) атрибуты / value-объекты игрока
+    local info = collectTeamInfo(p)
+    if info then return "player:" .. info end
+
+    -- 4) атрибуты / value-объекты персонажа
+    local char = p.Character
+    if char then
+        info = collectTeamInfo(char)
+        if info then return "char:" .. info end
+    end
+
+    return nil
+end
+
+local function getTeamKey(p)
+    local now = os.clock()
+    local c = teamCache[p]
+    if c and (now - c.time) < TEA
