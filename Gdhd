@@ -1,6 +1,6 @@
-441830Вот исходный скрипт в его первоначальном виде (вернул всё к началу, как было до добавления новых скинов):
+Вот исходный скрипт в его первоначальном виде (вернул всё к началу, как было до
+добавления новых скинов):
 
-```lua
 -- ==========================================
 -- XENO HUB PRO  |  НОВЫЙ ИНТЕРФЕЙС
 -- Сайдбар [MAIN / GAMES / SYSTEM] -> страницы игр -> под-вкладки
@@ -606,4 +606,3615 @@ end
 local function getTeamKey(p)
     local now = os.clock()
     local c = teamCache[p]
-    if c and (now - c.time) < TEA
+    if c and (now - c.time) < TEAM_CACHE_TTL then
+        return c.key
+    end
+    local key = computeTeamKey(p)
+    if c then
+        c.key, c.time = key, now
+    else
+        teamCache[p] = {key = key, time = now}
+    end
+    return key
+end
+
+Players.PlayerRemoving:Connect(function(p) teamCache[p] = nil end)
+
+local function isEnemy(p)
+    if p == player then return false end
+    if not state.teamCheck then return true end
+
+    local mine = getTeamKey(player)
+    local theirs = getTeamKey(p)
+    if mine == nil or theirs == nil then
+        return true -- команда неизвестна (FFA / нестандартная система)
+    end
+    return mine ~= theirs
+end
+
+-- диагностика: подробности пишутся в консоль (F9), краткий итог - уведомлением
+local function debugTeamCheck()
+    teamCache = {}
+
+    local function dumpAttributes(label, inst)
+        if not inst then return end
+        local ok, attrs = pcall(function() return inst:GetAttributes() end)
+        if ok and type(attrs) == "table" then
+            for name, v in pairs(attrs) do
+                warn(string.format("[XenoHub]   %s attr %s = %s", label, tostring(name), tostring(v)))
+            end
+        end
+    end
+
+    local mine = getTeamKey(player)
+    warn("[XenoHub] ===== Диагностика Тим Чека =====")
+    warn(string.format("[XenoHub] Я: %s | Team=%s | Neutral=%s | TeamColor=%s | ключ=%s",
+        player.Name, tostring(player.Team), tostring(player.Neutral),
+        tostring(player.TeamColor), tostring(mine)))
+    dumpAttributes("player", player)
+    dumpAttributes("char", player.Character)
+
+    local enemies, mates, unknown = 0, 0, 0
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player then
+            local key = getTeamKey(p)
+            local enemy = isEnemy(p)
+            if key == nil then unknown = unknown + 1 elseif enemy then enemies = enemies + 1 else mates = mates + 1 end
+            warn(string.format("[XenoHub] %s | Team=%s | ключ=%s | враг=%s",
+                p.Name, tostring(p.Team), tostring(key), tostring(enemy)))
+        end
+    end
+
+    if mine == nil then
+        notify("Моя команда не определена (FFA?). Детали: консоль F9", "warn", 5, "ui_teamdbg")
+    else
+        notify(string.format("Враги: %d  •  Союзники: %d  •  ?: %d", enemies, mates, unknown), nil, 5, "ui_teamdbg")
+    end
+end
+
+local function hasKatanaEquipped(char)
+    if not char then return false end
+    local tool = char:FindFirstChildOfClass("Tool")
+    if tool then
+        local tName = tool.Name:lower()
+        if tName:find("katana") or tName:find("deflect") or tName:find("sword") then
+            return true
+        end
+    end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local anim = hum and hum:FindFirstChildOfClass("Animator")
+    if anim then
+        for _, track in ipairs(anim:GetPlayingAnimationTracks()) do
+            local aName = track.Animation and track.Animation.Name:lower() or ""
+            if aName:find("katana") or aName:find("deflect") or aName:find("parry") or aName:find("block") then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function setSwitchVisual(stateKey, val, animate)
+    local setter = ui.switches[stateKey]
+    if setter then setter(val, animate) end
+end
+
+local function toggleFeature(stateKey, forcedVal, silent)
+    if forcedVal ~= nil then
+        state[stateKey] = forcedVal
+    else
+        state[stateKey] = not state[stateKey]
+    end
+    local val = state[stateKey]
+
+    setSwitchVisual(stateKey, val, true)
+
+    if not silent then
+        notify((featureNames[stateKey] or stateKey) .. ": " .. (val and "ВКЛ" or "ВЫКЛ"),
+            val and "on" or "off", 2, stateKey)
+    end
+
+    if callbacks[stateKey] then
+        callbacks[stateKey](val)
+    end
+end
+
+local function handleCustomButtonInput(buttonName)
+    if waitingForBindKey then
+        local targetKey = waitingForBindKey
+        local bindBtn = ui.bindButtons[targetKey]
+        keybinds[targetKey] = buttonName
+        if bindBtn then
+            bindBtn.Text = getBindLabel(buttonName)
+            bindBtn.TextColor3 = themes[state.currentThemeIndex].SubText
+        end
+        waitingForBindKey = nil
+        return
+    end
+
+    for stateKey, boundItem in pairs(keybinds) do
+        if boundItem == buttonName and stateKey ~= "rivalsAimbot" then
+            toggleFeature(stateKey)
+            break
+        end
+    end
+end
+
+-- ==========================================
+-- КОНФИГИ
+-- ==========================================
+local function sanitizeName(name)
+    name = tostring(name or "default"):gsub("[^%w_%-]", "")
+    return (name ~= "" and name) or "default"
+end
+
+local function ensureConfigFolder()
+    if typeof(isfolder) == "function" and typeof(makefolder) == "function" then
+        if not isfolder(CONFIG_FOLDER) then pcall(makefolder, CONFIG_FOLDER) end
+    end
+end
+
+local function listConfigFiles()
+    ensureConfigFolder()
+    local result = {}
+    if typeof(listfiles) == "function" then
+        local ok, files = pcall(listfiles, CONFIG_FOLDER)
+        if ok and type(files) == "table" then
+            for _, path in ipairs(files) do
+                local clean = path:gsub("\\", "/")
+                local name = clean:match("([^/]+)%.json$")
+                if name then table.insert(result, name) end
+            end
+        end
+    end
+    if #result == 0 then table.insert(result, "default") end
+    table.sort(result)
+    return result
+end
+
+local function saveConfig(name)
+    name = sanitizeName(name)
+    ensureConfigFolder()
+    local path = CONFIG_FOLDER .. "/" .. name .. ".json"
+
+    local configData = {
+        themeIndex = state.currentThemeIndex,
+        states = {},
+        keybinds = {},
+        espConfig = state.espConfig,
+        aimbotConfig = state.aimbotConfig,
+        skinConfig = state.skinConfig,
+        walkSpeedVal = state.walkSpeedVal,
+        jumpPowerVal = state.jumpPowerVal,
+        flySpeed = state.flySpeed,
+        hitboxSize = config.rivalsHitboxSize,
+        triggerDelay = state.triggerDelay,
+        triggerKatanaCheck = state.triggerKatanaCheck
+    }
+
+    for key, val in pairs(state) do
+        if typeof(val) == "boolean" and key ~= "minimized" then
+            configData.states[key] = val
+        end
+    end
+
+    for stateKey, bindItem in pairs(keybinds) do
+        if typeof(bindItem) == "EnumItem" then
+            if bindItem.EnumType == Enum.KeyCode then
+                configData.keybinds[stateKey] = "Key." .. bindItem.Name
+            elseif bindItem.EnumType == Enum.UserInputType then
+                configData.keybinds[stateKey] = "Mouse." .. bindItem.Name
+            end
+        elseif typeof(bindItem) == "string" then
+            configData.keybinds[stateKey] = "Custom." .. bindItem
+        end
+    end
+
+    local jsonSuccess, encoded = pcall(function() return HttpService:JSONEncode(configData) end)
+    if jsonSuccess and typeof(writefile) == "function" then
+        return pcall(writefile, path, encoded)
+    end
+    return false
+end
+
+local function createConfig(name)
+    name = sanitizeName(name)
+    ensureConfigFolder()
+    local path = CONFIG_FOLDER .. "/" .. name .. ".json"
+    if typeof(isfile) == "function" and isfile(path) then
+        return false, "Уже существует"
+    end
+    return saveConfig(name)
+end
+
+local function loadConfig(name)
+    name = sanitizeName(name)
+    local path = CONFIG_FOLDER .. "/" .. name .. ".json"
+    if typeof(readfile) ~= "function" or typeof(isfile) ~= "function" or not isfile(path) then
+        return false, "Файл не найден"
+    end
+
+    local readOk, content = pcall(readfile, path)
+    if not readOk or not content then return false end
+
+    local decodeOk, decoded = pcall(function() return HttpService:JSONDecode(content) end)
+    if not decodeOk or type(decoded) ~= "table" then return false end
+
+    if decoded.themeIndex and themes[decoded.themeIndex] then
+        state.currentThemeIndex = decoded.themeIndex
+    end
+
+    if type(decoded.keybinds) == "table" then
+        keybinds = {}
+        for stateKey, val in pairs(decoded.keybinds) do
+            if type(val) == "string" then
+                if val:sub(1, 4) == "Key." then
+                    pcall(function() keybinds[stateKey] = Enum.KeyCode[val:sub(5)] end)
+                elseif val:sub(1, 6) == "Mouse." then
+                    pcall(function() keybinds[stateKey] = Enum.UserInputType[val:sub(7)] end)
+                elseif val:sub(1, 7) == "Custom." then
+                    keybinds[stateKey] = val:sub(8)
+                else
+                    pcall(function() keybinds[stateKey] = Enum.KeyCode[val] end)
+                end
+            end
+        end
+        for stateKey, bindBtn in pairs(ui.bindButtons) do
+            bindBtn.Text = getBindLabel(keybinds[stateKey])
+        end
+    end
+
+    if type(decoded.espConfig) == "table" then
+        for k, v in pairs(decoded.espConfig) do state.espConfig[k] = v end
+    end
+    if type(decoded.aimbotConfig) == "table" then
+        for k, v in pairs(decoded.aimbotConfig) do state.aimbotConfig[k] = v end
+    end
+    if type(decoded.skinConfig) == "table" then
+        for k, v in pairs(decoded.skinConfig) do state.skinConfig[k] = v end
+        if type(state.skinConfig.perWeapon) ~= "table" then state.skinConfig.perWeapon = {} end
+    end
+
+    if decoded.walkSpeedVal then state.walkSpeedVal = decoded.walkSpeedVal end
+    if decoded.jumpPowerVal then state.jumpPowerVal = decoded.jumpPowerVal end
+    if decoded.flySpeed then state.flySpeed = decoded.flySpeed end
+    if decoded.hitboxSize then config.rivalsHitboxSize = decoded.hitboxSize end
+    if decoded.triggerDelay then state.triggerDelay = decoded.triggerDelay end
+    if decoded.triggerKatanaCheck ~= nil then state.triggerKatanaCheck = decoded.triggerKatanaCheck end
+
+    if type(decoded.states) == "table" then
+        for stateKey, enabled in pairs(decoded.states) do
+            if state[stateKey] ~= nil and state[stateKey] ~= enabled then
+                toggleFeature(stateKey, enabled, true) -- silent: без уведомления на каждую функцию
+            end
+        end
+    end
+
+    for _, updater in pairs(ui.settingUpdaters) do updater() end
+    applyTheme()
+    return true
+end
+
+local function deleteConfig(name)
+    name = sanitizeName(name)
+    local path = CONFIG_FOLDER .. "/" .. name .. ".json"
+    if typeof(delfile) == "function" and typeof(isfile) == "function" and isfile(path) then
+        return pcall(delfile, path)
+    end
+    return false
+end
+
+-- ==========================================
+-- ОКНО: САЙДБАР / ШАПКА / СТРАНИЦЫ
+-- ==========================================
+do
+    local WIN_W, WIN_H = 600, 410
+    local SIDEBAR_W = 150
+    local HEADER_H = 45
+
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "BeautifulControlGui"
+    screenGui.ResetOnSpawn = false
+    screenGui.DisplayOrder = 9999
+    screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+    if syn and syn.protect_gui then
+        pcall(function() syn.protect_gui(screenGui) end)
+    elseif protectgui then
+        pcall(function() protectgui(screenGui) end)
+    end
+
+    screenGui.Parent = targetParent
+    ui.screenGui = screenGui
+
+    local shadow = Instance.new("Frame")
+    shadow.Name = "Shadow"
+    shadow.Size = UDim2.new(0, WIN_W + 16, 0, WIN_H + 16)
+    shadow.Position = UDim2.new(0.5, -(WIN_W / 2) - 8, 0.5, -(WIN_H / 2) - 8)
+    shadow.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    shadow.BackgroundTransparency = 0.65
+    shadow.BorderSizePixel = 0
+    shadow.Parent = screenGui
+    Instance.new("UICorner", shadow).CornerRadius = UDim.new(0, 16)
+    ui.shadow = shadow
+
+    local mainFrame = Instance.new("Frame")
+    mainFrame.Name = "MainFrame"
+    mainFrame.Size = UDim2.new(0, WIN_W, 0, WIN_H)
+    mainFrame.Position = UDim2.new(0.5, -(WIN_W / 2), 0.5, -(WIN_H / 2))
+    mainFrame.BorderSizePixel = 0
+    mainFrame.Active = true
+    mainFrame.ClipsDescendants = false
+    mainFrame.Parent = screenGui
+    ui.mainFrame = mainFrame
+    Instance.new("UICorner", mainFrame).CornerRadius = UDim.new(0, 14)
+    local mainStroke = Instance.new("UIStroke", mainFrame)
+    mainStroke.Thickness = 1.2
+    ui.mainStroke = mainStroke
+    bindTheme(function(t, i)
+        paint(mainFrame, {BackgroundColor3 = t.Bg}, i)
+        paint(mainStroke, {Color = t.Border}, i)
+    end)
+
+    -- ---------- Сайдбар ----------
+    local sidebar = Instance.new("Frame")
+    sidebar.Name = "Sidebar"
+    sidebar.Size = UDim2.new(0, SIDEBAR_W, 1, 0)
+    sidebar.BorderSizePixel = 0
+    sidebar.Parent = mainFrame
+    Instance.new("UICorner", sidebar).CornerRadius = UDim.new(0, 14)
+    ui.sidebar = sidebar
+
+    -- заглушка, чтобы правые углы сайдбара были прямыми
+    local sidebarFill = Instance.new("Frame")
+    sidebarFill.Size = UDim2.new(0, 16, 1, 0)
+    sidebarFill.Position = UDim2.new(1, -16, 0, 0)
+    sidebarFill.BorderSizePixel = 0
+    sidebarFill.Parent = sidebar
+
+    local sidebarLine = Instance.new("Frame")
+    sidebarLine.Size = UDim2.new(0, 1, 1, 0)
+    sidebarLine.Position = UDim2.new(1, -1, 0, 0)
+    sidebarLine.BorderSizePixel = 0
+    sidebarLine.ZIndex = 2
+    sidebarLine.Parent = sidebar
+
+    bindTheme(function(t, i)
+        paint(sidebar, {BackgroundColor3 = t.Sidebar}, i)
+        paint(sidebarFill, {BackgroundColor3 = t.Sidebar}, i)
+        paint(sidebarLine, {BackgroundColor3 = t.Border}, i)
+    end)
+
+    -- Горизонтальная линия под шапкой (через весь экран окна)
+    local headerLine = Instance.new("Frame")
+    headerLine.Name = "HeaderLine"
+    headerLine.Size = UDim2.new(1, 0, 0, 1)
+    headerLine.Position = UDim2.new(0, 0, 0, HEADER_H)
+    headerLine.BorderSizePixel = 0
+    headerLine.ZIndex = 3
+    headerLine.Parent = mainFrame
+    bindTheme(function(t, i) paint(headerLine, {BackgroundColor3 = t.Border}, i) end)
+
+    -- Бренд: (Icon) XENO [PRO]
+    local brand = Instance.new("Frame")
+    brand.Size = UDim2.new(1, 0, 0, HEADER_H)
+    brand.BackgroundTransparency = 1
+    brand.Parent = sidebar
+
+    local iconBadge = Instance.new("TextLabel")
+    iconBadge.Size = UDim2.new(0, 22, 0, 22)
+    iconBadge.Position = UDim2.new(0, 12, 0.5, -11)
+    iconBadge.Text = "X"
+    iconBadge.Font = Enum.Font.GothamBlack
+    iconBadge.TextSize = 12
+    iconBadge.TextColor3 = Color3.fromRGB(255, 255, 255)
+    iconBadge.Parent = brand
+    Instance.new("UICorner", iconBadge).CornerRadius = UDim.new(0, 6)
+
+    local logoLabel = Instance.new("TextLabel")
+    logoLabel.Size = UDim2.new(0, 44, 1, 0)
+    logoLabel.Position = UDim2.new(0, 42, 0, 0)
+    logoLabel.Text = "XENO"
+    logoLabel.Font = Enum.Font.GothamBlack
+    logoLabel.TextSize = 14
+    logoLabel.TextXAlignment = Enum.TextXAlignment.Left
+    logoLabel.BackgroundTransparency = 1
+    logoLabel.Parent = brand
+    ui.headerTitle = logoLabel
+
+    local logoBadge = Instance.new("TextLabel")
+    logoBadge.Size = UDim2.new(0, 32, 0, 16)
+    logoBadge.Position = UDim2.new(0, 90, 0.5, -8)
+    logoBadge.Text = "PRO"
+    logoBadge.Font = Enum.Font.GothamBold
+    logoBadge.TextSize = 9
+    logoBadge.TextColor3 = Color3.fromRGB(255, 255, 255)
+    logoBadge.Parent = brand
+    Instance.new("UICorner", logoBadge).CornerRadius = UDim.new(0, 4)
+    ui.logoBadge = logoBadge
+
+    bindTheme(function(t, i)
+        paint(iconBadge, {BackgroundColor3 = t.Accent}, i)
+        paint(logoBadge, {BackgroundColor3 = t.Accent}, i)
+        paint(logoLabel, {TextColor3 = t.Text}, i)
+    end)
+
+    -- Навигация
+    local navScroll = Instance.new("ScrollingFrame")
+    navScroll.Name = "Nav"
+    navScroll.Size = UDim2.new(1, 0, 1, -(HEADER_H + 7))
+    navScroll.Position = UDim2.new(0, 0, 0, HEADER_H + 5)
+    navScroll.BackgroundTransparency = 1
+    navScroll.BorderSizePixel = 0
+    navScroll.ScrollBarThickness = 0
+    navScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    navScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    navScroll.Parent = sidebar
+
+    local navLayout = Instance.new("UIListLayout")
+    navLayout.Padding = UDim.new(0, 2)
+    navLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    navLayout.Parent = navScroll
+
+    local navPad = Instance.new("UIPadding")
+    navPad.PaddingLeft = UDim.new(0, 8)
+    navPad.PaddingRight = UDim.new(0, 10)
+    navPad.PaddingTop = UDim.new(0, 2)
+    navPad.Parent = navScroll
+
+    local function selectPage(key)
+        local page = ui.pages[key]
+        if not page then return end
+        state.currentTab = key
+        for k, p in pairs(ui.pages) do
+            p.holder.Visible = (k == key)
+        end
+        if not state.minimized and ui.currentTabTitle then
+            ui.currentTabTitle.Text = page.title
+        end
+        refreshSelection()
+    end
+
+    local function navHeader(text, danger)
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, 0, 0, 20)
+        lbl.BackgroundTransparency = 1
+        lbl.Text = " [ " .. text .. " ]"
+        lbl.Font = Enum.Font.GothamBold
+        lbl.TextSize = 9
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        if danger then
+            lbl.TextColor3 = COLOR_DANGER
+        else
+            bindTheme(function(t, i) paint(lbl, {TextColor3 = t.Text}, i) end)
+        end
+        place(lbl, navScroll)
+    end
+
+    local function navDivider()
+        local wrap = Instance.new("Frame")
+        wrap.Size = UDim2.new(1, 0, 0, 8)
+        wrap.BackgroundTransparency = 1
+        local line = Instance.new("Frame")
+        line.Size = UDim2.new(1, -4, 0, 1)
+        line.Position = UDim2.new(0, 2, 0.5, 0)
+        line.BorderSizePixel = 0
+        line.Parent = wrap
+        bindTheme(function(t, i) paint(line, {BackgroundColor3 = t.Border}, i) end)
+        place(wrap, navScroll)
+    end
+
+    local function navButton(title, pageKey, isGame)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, 0, 0, 24)
+        btn.BackgroundTransparency = 1
+        btn.AutoButtonColor = false
+        btn.Text = "   " .. (isGame and ">" or "•") .. "  " .. title
+        btn.Font = Enum.Font.GothamMedium
+        btn.TextSize = 10
+        btn.TextXAlignment = Enum.TextXAlignment.Left
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+        local indicator = Instance.new("Frame")
+        indicator.Name = "Indicator"
+        indicator.Size = UDim2.new(0, 3, 0.6, 0)
+        indicator.Position = UDim2.new(0, 2, 0.2, 0)
+        indicator.BorderSizePixel = 0
+        indicator.BackgroundTransparency = 1
+        indicator.Parent = btn
+        Instance.new("UICorner", indicator).CornerRadius = UDim.new(1, 0)
+
+        local tag = nil
+        if isGame then
+            tag = Instance.new("TextLabel")
+            tag.Size = UDim2.new(0, 44, 1, 0)
+            tag.Position = UDim2.new(1, -48, 0, 0)
+            tag.BackgroundTransparency = 1
+            tag.Text = "ACTIVE"
+            tag.Font = Enum.Font.GothamBold
+            tag.TextSize = 7
+            tag.TextXAlignment = Enum.TextXAlignment.Right
+            tag.Visible = false
+            tag.Parent = btn
+        end
+
+        place(btn, navScroll)
+        ui.navItems[pageKey] = {btn = btn, indicator = indicator, tag = tag}
+        btn.Activated:Connect(function() selectPage(pageKey) end)
+    end
+
+    bindSelection(function(t, i)
+        for key, item in pairs(ui.navItems) do
+            local sel = (state.currentTab == key)
+            paint(item.btn, {
+                BackgroundColor3 = t.Card,
+                BackgroundTransparency = sel and 0.15 or 1,
+                TextColor3 = sel and t.Accent or t.SubText
+            }, i)
+            paint(item.indicator, {
+                BackgroundColor3 = t.Accent,
+                BackgroundTransparency = sel and 0 or 1
+            }, i)
+            if item.tag then
+                item.tag.Visible = sel
+                item.tag.TextColor3 = t.Accent
+            end
+        end
+    end)
+
+    -- ---------- Верхняя панель ----------
+    local topBar = Instance.new("Frame")
+    topBar.Name = "TopBar"
+    topBar.Size = UDim2.new(1, -SIDEBAR_W, 0, HEADER_H)
+    topBar.Position = UDim2.new(0, SIDEBAR_W, 0, 0)
+    topBar.BackgroundTransparency = 1
+    topBar.Active = true
+    topBar.Parent = mainFrame
+    ui.topBar = topBar
+
+    local currentTabTitle = Instance.new("TextLabel")
+    currentTabTitle.Size = UDim2.new(1, -110, 1, 0)
+    currentTabTitle.Position = UDim2.new(0, 16, 0, 0)
+    currentTabTitle.Text = "RIVALS"
+    currentTabTitle.Font = Enum.Font.GothamBold
+    currentTabTitle.TextSize = 13
+    currentTabTitle.TextTruncate = Enum.TextTruncate.AtEnd
+    currentTabTitle.TextXAlignment = Enum.TextXAlignment.Left
+    currentTabTitle.BackgroundTransparency = 1
+    currentTabTitle.Parent = topBar
+    ui.currentTabTitle = currentTabTitle
+    bindTheme(function(t, i) paint(currentTabTitle, {TextColor3 = t.Text}, i) end)
+
+    local minButton = Instance.new("TextButton")
+    minButton.Size = UDim2.new(0, 24, 0, 24)
+    minButton.Position = UDim2.new(1, -62, 0.5, -12)
+    minButton.Text = "—"
+    minButton.Font = Enum.Font.GothamBold
+    minButton.TextSize = 11
+    minButton.AutoButtonColor = true
+    minButton.Parent = topBar
+    Instance.new("UICorner", minButton).CornerRadius = UDim.new(0, 6)
+    local minStroke = Instance.new("UIStroke", minButton)
+    minStroke.Thickness = 1
+    bindTheme(function(t, i)
+        paint(minButton, {BackgroundColor3 = t.Card, TextColor3 = t.Text}, i)
+        paint(minStroke, {Color = t.Border}, i)
+    end)
+
+    local closeButton = Instance.new("TextButton")
+    closeButton.Size = UDim2.new(0, 24, 0, 24)
+    closeButton.Position = UDim2.new(1, -34, 0.5, -12)
+    closeButton.BackgroundColor3 = Color3.fromRGB(215, 65, 65)
+    closeButton.Text = "×"
+    closeButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+    closeButton.Font = Enum.Font.GothamBold
+    closeButton.TextSize = 16
+    closeButton.Parent = topBar
+    Instance.new("UICorner", closeButton).CornerRadius = UDim.new(0, 6)
+
+    closeButton.Activated:Connect(function()
+        screenGui:Destroy()
+        if ui.skeletonGui then
+            ui.skeletonGui:Destroy()
+            ui.skeletonGui = nil
+        end
+    end)
+
+    -- ---------- Область контента ----------
+    local contentArea = Instance.new("Frame")
+    contentArea.Name = "ContentArea"
+    contentArea.Size = UDim2.new(1, -SIDEBAR_W, 1, -(HEADER_H + 1))
+    contentArea.Position = UDim2.new(0, SIDEBAR_W, 0, HEADER_H + 1)
+    contentArea.BackgroundTransparency = 1
+    contentArea.Parent = mainFrame
+    ui.contentArea = contentArea
+
+    local resizeHandle = Instance.new("TextButton")
+    resizeHandle.Name = "ResizeHandle"
+    resizeHandle.Size = UDim2.new(0, 20, 0, 20)
+    resizeHandle.Position = UDim2.new(1, -20, 1, -20)
+    resizeHandle.BackgroundTransparency = 1
+    resizeHandle.Text = "◢"
+    resizeHandle.TextSize = 12
+    resizeHandle.ZIndex = 10
+    resizeHandle.Parent = mainFrame
+    ui.resizeHandle = resizeHandle
+    bindTheme(function(t, i) paint(resizeHandle, {TextColor3 = t.SubText}, i) end)
+
+    -- ---------- Сворачивание ----------
+    local savedSizeBeforeMin = mainFrame.Size
+    minButton.Activated:Connect(function()
+        state.minimized = not state.minimized
+        if state.minimized then
+            savedSizeBeforeMin = mainFrame.Size
+            sidebar.Visible = false
+            contentArea.Visible = false
+            resizeHandle.Visible = false
+            headerLine.Visible = false
+            topBar.Size = UDim2.new(1, 0, 1, 0)
+            topBar.Position = UDim2.new(0, 0, 0, 0)
+            currentTabTitle.Text = "XENO HUB (СВЕРНУТО)"
+            TweenService:Create(mainFrame, TweenInfo.new(0.25, Enum.EasingStyle.Quad), {Size = UDim2.new(0, 260, 0, 45)}):Play()
+            TweenService:Create(shadow, TweenInfo.new(0.25, Enum.EasingStyle.Quad), {Size = UDim2.new(0, 276, 0, 61)}):Play()
+        else
+            sidebar.Visible = true
+            contentArea.Visible = true
+            resizeHandle.Visible = true
+            headerLine.Visible = true
+            topBar.Size = UDim2.new(1, -SIDEBAR_W, 0, HEADER_H)
+            topBar.Position = UDim2.new(0, SIDEBAR_W, 0, 0)
+            local page = ui.pages[state.currentTab]
+            currentTabTitle.Text = page and page.title or state.currentTab
+            TweenService:Create(mainFrame, TweenInfo.new(0.25, Enum.EasingStyle.Quad), {Size = savedSizeBeforeMin}):Play()
+            TweenService:Create(shadow, TweenInfo.new(0.25, Enum.EasingStyle.Quad), {Size = UDim2.new(0, savedSizeBeforeMin.X.Offset + 16, 0, savedSizeBeforeMin.Y.Offset + 16)}):Play()
+        end
+    end)
+
+    -- ---------- Ресайз ----------
+    local isResizing = false
+    local resizeStartMouse = nil
+    local startFrameSize = nil
+    local minW, minH = 520, 340
+    local maxW, maxH = 900, 650
+
+    resizeHandle.InputBegan:Connect(function(input)
+        if (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) and not state.minimized then
+            isResizing = true
+            resizeStartMouse = input.Position
+            startFrameSize = mainFrame.AbsoluteSize
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    isResizing = false
+                end
+            end)
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(input)
+        if isResizing and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - resizeStartMouse
+            local newWidth = math.clamp(startFrameSize.X + delta.X, minW, maxW)
+            local newHeight = math.clamp(startFrameSize.Y + delta.Y, minH, maxH)
+            mainFrame.Size = UDim2.new(0, newWidth, 0, newHeight)
+            shadow.Size = UDim2.new(0, newWidth + 16, 0, newHeight + 16)
+        end
+    end)
+
+    -- ---------- Страницы и под-вкладки ----------
+    local function newScroll(parent, pos, size)
+        local sf = Instance.new("ScrollingFrame")
+        sf.Position = pos
+        sf.Size = size
+        sf.BackgroundTransparency = 1
+        sf.BorderSizePixel = 0
+        sf.ScrollBarThickness = 3
+        sf.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        sf.CanvasSize = UDim2.new(0, 0, 0, 0)
+        sf.Visible = false
+        sf.Parent = parent
+
+        local layout = Instance.new("UIListLayout")
+        layout.Padding = UDim.new(0, 6)
+        layout.SortOrder = Enum.SortOrder.LayoutOrder
+        layout.Parent = sf
+
+        local pad = Instance.new("UIPadding")
+        pad.PaddingRight = UDim.new(0, 8)
+        pad.PaddingBottom = UDim.new(0, 6)
+        pad.Parent = sf
+
+        bindTheme(function(t, i) sf.ScrollBarImageColor3 = t.Accent end)
+        return sf
+    end
+
+    local function createPage(key, title, subTabs)
+        local holder = Instance.new("Frame")
+        holder.Name = "Page_" .. key
+        holder.Size = UDim2.new(1, 0, 1, 0)
+        holder.BackgroundTransparency = 1
+        holder.Visible = false
+        holder.Parent = contentArea
+
+        local page = {holder = holder, title = title, subs = {}, subButtons = {}, currentSub = nil}
+        ui.pages[key] = page
+
+        if not subTabs then
+            local sf = newScroll(holder, UDim2.new(0, 10, 0, 10), UDim2.new(1, -20, 1, -16))
+            sf.Visible = true
+            ui.tabs[key] = sf
+            return page
+        end
+
+        local subBar = Instance.new("Frame")
+        subBar.Name = "SubTabs"
+        subBar.Size = UDim2.new(1, -20, 0, 26)
+        subBar.Position = UDim2.new(0, 10, 0, 10)
+        subBar.BackgroundTransparency = 1
+        subBar.Parent = holder
+
+        local barLayout = Instance.new("UIListLayout")
+        barLayout.FillDirection = Enum.FillDirection.Horizontal
+        barLayout.Padding = UDim.new(0, 6)
+        barLayout.SortOrder = Enum.SortOrder.LayoutOrder
+        barLayout.Parent = subBar
+
+        local function setSub(subKey)
+            page.currentSub = subKey
+            for k, sf in pairs(page.subs) do
+                sf.Visible = (k == subKey)
+            end
+            refreshSelection()
+        end
+        page.setSub = setSub
+
+        for i, sub in ipairs(subTabs) do
+            local sf = newScroll(holder, UDim2.new(0, 10, 0, 44), UDim2.new(1, -20, 1, -50))
+            page.subs[sub.key] = sf
+            ui.tabs[key .. sub.key] = sf
+
+            local btn = Instance.new("TextButton")
+            btn.Size = UDim2.new(0, 0, 1, 0)
+            btn.AutomaticSize = Enum.AutomaticSize.X
+            btn.AutoButtonColor = false
+            btn.Text = sub.title
+            btn.Font = Enum.Font.GothamBold
+            btn.TextSize = 10
+            btn.LayoutOrder = i
+            btn.Parent = subBar
+            Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+            local btnPad = Instance.new("UIPadding", btn)
+            btnPad.PaddingLeft = UDim.new(0, 12)
+            btnPad.PaddingRight = UDim.new(0, 12)
+            local btnStroke = Instance.new("UIStroke", btn)
+            btnStroke.Thickness = 1
+
+            page.subButtons[sub.key] = {btn = btn, stroke = btnStroke}
+            btn.Activated:Connect(function() setSub(sub.key) end)
+        end
+
+        bindSelection(function(t, i)
+            for k, b in pairs(page.subButtons) do
+                local sel = (page.currentSub == k)
+                paint(b.btn, {
+                    BackgroundColor3 = sel and t.Accent or t.Card,
+                    TextColor3 = sel and Color3.fromRGB(255, 255, 255) or t.SubText
+                }, i)
+                paint(b.stroke, {Color = sel and t.AccentLight or t.Border}, i)
+            end
+        end)
+
+        page.currentSub = subTabs[1].key
+        page.subs[subTabs[1].key].Visible = true
+        return page
+    end
+
+    createPage("Main", "ОСНОВНОЕ")
+    createPage("Visuals", "ВИЗУАЛЫ")
+    createPage("Settings", "НАСТРОЙКИ")
+    createPage("Rivals", "RIVALS", {
+        {key = "Combat", title = "Аимбот & Бой"},
+        {key = "Esp", title = "Визуалы & ESP"},
+        {key = "Skins", title = "Скины"},
+    })
+    createPage("Doors", "DOORS")
+    createPage("Jailbreak", "JAILBREAK")
+    createPage("Forest", "99 NIGHTS")
+    createPage("Garden", "GARDEN 2")
+    createPage("Keyboard", "KEYBOARD")
+    createPage("Config", "КОНФИГ")
+
+    navHeader("MAIN")
+    navButton("Основное", "Main", false)
+    navButton("Визуалы", "Visuals", false)
+    navButton("Настройки", "Settings", false)
+    navDivider()
+    navHeader("GAMES")
+    navButton("Rivals", "Rivals", true)
+    navButton("Doors", "Doors", true)
+    navButton("Jailbreak", "Jailbreak", true)
+    navButton("99 Nights", "Forest", true)
+    navButton("Garden 2", "Garden", true)
+    navDivider()
+    navHeader("SYSTEM", true)
+    navButton("Keyboard", "Keyboard", false)
+    navButton("Конфиг", "Config", false)
+
+    selectPage(state.currentTab)
+end
+
+-- ==========================================
+-- ЭЛЕМЕНТЫ: СТРОКА / ЧЕКБОКС / СЛАЙДЕР / СПИСОК
+-- ==========================================
+local function newRow(parent, height)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, height or 32)
+    row.BorderSizePixel = 0
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 7)
+    local stroke = Instance.new("UIStroke", row)
+    stroke.Thickness = 1
+    bindTheme(function(t, i)
+        paint(row, {BackgroundColor3 = t.Card}, i)
+        paint(stroke, {Color = t.Border}, i)
+    end)
+    place(row, parent)
+    return row, stroke
+end
+
+local function makeRowLabel(row, text, x, rightMargin)
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -(x + rightMargin), 1, 0)
+    label.Position = UDim2.new(0, x, 0, 0)
+    label.BackgroundTransparency = 1
+    label.Text = text
+    label.Font = Enum.Font.GothamMedium
+    label.TextSize = 10
+    label.TextTruncate = Enum.TextTruncate.AtEnd
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Parent = row
+    bindTheme(function(t, i) paint(label, {TextColor3 = t.Text}, i) end)
+    return label
+end
+
+local function makeClickArea(row, onClick)
+    local overlay = Instance.new("TextButton")
+    overlay.Name = "ClickArea"
+    overlay.Size = UDim2.new(1, 0, 1, 0)
+    overlay.BackgroundTransparency = 1
+    overlay.AutoButtonColor = false
+    overlay.Text = ""
+    overlay.Parent = row
+    overlay.Activated:Connect(onClick)
+    return overlay
+end
+
+local function buildCheckbox(row)
+    local box = Instance.new("Frame")
+    box.Name = "CheckBox"
+    box.Size = UDim2.new(0, 16, 0, 16)
+    box.Position = UDim2.new(0, 10, 0.5, -8)
+    box.BorderSizePixel = 0
+    box.Parent = row
+    Instance.new("UICorner", box).CornerRadius = UDim.new(0, 4)
+    local boxStroke = Instance.new("UIStroke", box)
+    boxStroke.Thickness = 1.2
+
+    local check = Instance.new("TextLabel")
+    check.Size = UDim2.new(1, 0, 1, 0)
+    check.BackgroundTransparency = 1
+    check.Text = "✓"
+    check.Font = Enum.Font.GothamBlack
+    check.TextSize = 12
+    check.TextColor3 = Color3.fromRGB(255, 255, 255)
+    check.Parent = box
+
+    return function(val, animate)
+        local t = themes[state.currentThemeIndex]
+        local instant = not animate
+        paint(box, {BackgroundColor3 = val and t.Accent or t.Bg}, instant)
+        paint(boxStroke, {Color = val and t.AccentLight or t.SubText}, instant)
+        paint(check, {TextTransparency = val and 0 or 1}, instant)
+    end
+end
+
+local function createSectionTitle(parentTab, text)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, 0, 0, 20)
+    lbl.Text = "  " .. text
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 9
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.BackgroundTransparency = 1
+    bindTheme(function(t, i) paint(lbl, {TextColor3 = t.Accent}, i) end)
+    place(lbl, parentTab)
+    return lbl
+end
+
+local function createInteractiveCard(title, parentTab, stateKey, onToggle)
+    callbacks[stateKey] = onToggle
+    featureNames[stateKey] = title
+
+    local row = newRow(parentTab, 32)
+    makeClickArea(row, function() toggleFeature(stateKey) end)
+
+    local setBox = buildCheckbox(row)
+    ui.switches[stateKey] = setBox
+    makeRowLabel(row, title, 36, 56)
+
+    local bindBtn = Instance.new("TextButton")
+    bindBtn.Size = UDim2.new(0, 38, 0, 20)
+    bindBtn.Position = UDim2.new(1, -46, 0.5, -10)
+    bindBtn.BackgroundTransparency = 0.3
+    bindBtn.AutoButtonColor = false
+    bindBtn.Text = getBindLabel(keybinds[stateKey])
+    bindBtn.Font = Enum.Font.GothamBold
+    bindBtn.TextSize = 8
+    bindBtn.Parent = row
+    Instance.new("UICorner", bindBtn).CornerRadius = UDim.new(0, 5)
+    local bindStroke = Instance.new("UIStroke", bindBtn)
+    bindStroke.Thickness = 0.8
+    ui.bindButtons[stateKey] = bindBtn
+
+    bindTheme(function(t, i)
+        paint(bindBtn, {BackgroundColor3 = t.Bg}, i)
+        paint(bindStroke, {Color = t.Border}, i)
+        if waitingForBindKey ~= stateKey then
+            paint(bindBtn, {TextColor3 = t.SubText}, i)
+        end
+        setBox(state[stateKey] == true, not i)
+    end)
+
+    bindBtn.Activated:Connect(function()
+        if waitingForBindKey == stateKey then
+            waitingForBindKey = nil
+            bindBtn.Text = getBindLabel(keybinds[stateKey])
+            bindBtn.TextColor3 = themes[state.currentThemeIndex].SubText
+        else
+            waitingForBindKey = stateKey
+            bindBtn.Text = "[...]"
+            bindBtn.TextColor3 = themes[state.currentThemeIndex].Accent
+        end
+    end)
+
+    return row
+end
+
+local function createOptionCheckbox(title, parentTab, tbl, key)
+    local row = newRow(parentTab, 32)
+    local setBox = buildCheckbox(row)
+    makeRowLabel(row, title, 36, 10)
+
+    local function show(animate)
+        setBox(tbl[key] == true, animate)
+    end
+    makeClickArea(row, function()
+        tbl[key] = not tbl[key]
+        show(true)
+    end)
+    show(false)
+    table.insert(ui.settingUpdaters, function() show(false) end)
+    bindTheme(function(t, i) show(not i) end)
+    return row
+end
+
+local function createSimpleButton(title, parentTab, callback)
+    local row = newRow(parentTab, 32)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 1, 0)
+    btn.BackgroundTransparency = 1
+    btn.Text = title
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 10
+    btn.Parent = row
+    bindTheme(function(t, i) paint(btn, {TextColor3 = t.Text}, i) end)
+    btn.Activated:Connect(function() callback(btn) end)
+    return row, btn
+end
+
+local function toFormatter(fmt)
+    if type(fmt) == "function" then return fmt end
+    local pattern = fmt or "%.2f"
+    return function(v)
+        if pattern:find("%%d") then v = math.floor(v + 0.5) end
+        return string.format(pattern, v)
+    end
+end
+
+local function createSlider(title, parentTab, minVal, maxVal, step, getVal, setVal, fmt)
+    local format = toFormatter(fmt)
+    local row = newRow(parentTab, 32)
+
+    local label = makeRowLabel(row, title, 36, 0)
+    label.Size = UDim2.new(0.4, -36, 1, 0)
+
+    local valLabel = Instance.new("TextLabel")
+    valLabel.Size = UDim2.new(0, 52, 1, 0)
+    valLabel.Position = UDim2.new(1, -62, 0, 0)
+    valLabel.BackgroundTransparency = 1
+    valLabel.Font = Enum.Font.GothamBold
+    valLabel.TextSize = 10
+    valLabel.TextXAlignment = Enum.TextXAlignment.Right
+    valLabel.Parent = row
+
+    local hit = Instance.new("Frame")
+    hit.Size = UDim2.new(0.57, -76, 0, 20)
+    hit.Position = UDim2.new(0.43, 0, 0.5, -10)
+    hit.BackgroundTransparency = 1
+    hit.Active = true
+    hit.Parent = row
+
+    local bar = Instance.new("Frame")
+    bar.Size = UDim2.new(1, 0, 0, 4)
+    bar.Position = UDim2.new(0, 0, 0.5, -2)
+    bar.BorderSizePixel = 0
+    bar.Parent = hit
+    Instance.new("UICorner", bar).CornerRadius = UDim.new(1, 0)
+
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.new(0, 0, 1, 0)
+    fill.BorderSizePixel = 0
+    fill.Parent = bar
+    Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 12, 0, 12)
+    knob.AnchorPoint = Vector2.new(0.5, 0.5)
+    knob.Position = UDim2.new(0, 0, 0.5, 0)
+    knob.BorderSizePixel = 0
+    knob.ZIndex = 2
+    knob.Parent = hit
+    Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+    bindTheme(function(t, i)
+        paint(valLabel, {TextColor3 = t.Accent}, i)
+        paint(bar, {BackgroundColor3 = t.Bg}, i)
+        paint(fill, {BackgroundColor3 = t.Accent}, i)
+        paint(knob, {BackgroundColor3 = t.AccentLight or t.Accent}, i)
+    end)
+
+    local function refresh()
+        local cur = math.clamp(getVal(), minVal, maxVal)
+        local alpha = (maxVal > minVal) and ((cur - minVal) / (maxVal - minVal)) or 0
+        fill.Size = UDim2.new(alpha, 0, 1, 0)
+        knob.Position = UDim2.new(alpha, 0, 0.5, 0)
+        valLabel.Text = format(cur)
+    end
+    refresh()
+    table.insert(ui.settingUpdaters, refresh)
+
+    local function setFromX(x)
+        local width = math.max(hit.AbsoluteSize.X, 1)
+        local alpha = math.clamp((x - hit.AbsolutePosition.X) / width, 0, 1)
+        local raw = minVal + alpha * (maxVal - minVal)
+        local snapped = math.floor((raw - minVal) / step + 0.5) * step + minVal
+        snapped = tonumber(string.format("%.4f", snapped)) or minVal
+        snapped = math.clamp(snapped, minVal, maxVal)
+        setVal(snapped)
+        refresh()
+    end
+
+    hit.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            sliderDrag = setFromX
+            setFromX(input.Position.X)
+        end
+    end)
+
+    return row
+end
+
+local function createDropdown(title, parentTab, options, getKey, setKey)
+    local HEAD_H = 32
+    local row = newRow(parentTab, HEAD_H)
+    row.ClipsDescendants = true
+
+    local label = makeRowLabel(row, title, 36, 0)
+    label.Size = UDim2.new(0.4, -36, 0, HEAD_H)
+
+    local head = Instance.new("TextButton")
+    head.Size = UDim2.new(0.57, -12, 0, 22)
+    head.Position = UDim2.new(0.43, 0, 0, 5)
+    head.AutoButtonColor = false
+    head.Font = Enum.Font.GothamBold
+    head.TextSize = 9
+    head.Parent = row
+    Instance.new("UICorner", head).CornerRadius = UDim.new(0, 5)
+    local headStroke = Instance.new("UIStroke", head)
+    headStroke.Thickness = 1
+
+    local isOpen = false
+    local optButtons = {}
+
+    local function labelFor(key)
+        for _, o in ipairs(options) do
+            if o.value == key then return o.label end
+        end
+        return tostring(key)
+    end
+
+    local function refresh()
+        local t = themes[state.currentThemeIndex]
+        head.Text = labelFor(getKey()) .. (isOpen and "  ▲" or "  ▼")
+        for _, ob in ipairs(optButtons) do
+            ob.btn.TextColor3 = (ob.value == getKey()) and t.Accent or t.Text
+        end
+    end
+
+    local function setOpen(v)
+        isOpen = v
+        local h = v and (HEAD_H + 4 + #options * 24) or HEAD_H
+        TweenService:Create(row, TweenInfo.new(0.15, Enum.EasingStyle.Quad), {Size = UDim2.new(1, 0, 0, h)}):Play()
+        refresh()
+    end
+    head.Activated:Connect(function() setOpen(not isOpen) end)
+
+    for i, opt in ipairs(options) do
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(0.57, -12, 0, 22)
+        b.Position = UDim2.new(0.43, 0, 0, HEAD_H + 2 + (i - 1) * 24)
+        b.AutoButtonColor = false
+        b.Text = opt.label
+        b.Font = Enum.Font.GothamMedium
+        b.TextSize = 9
+        b.Parent = row
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
+        b.Activated:Connect(function()
+            setKey(opt.value)
+            setOpen(false)
+        end)
+        table.insert(optButtons, {btn = b, value = opt.value})
+    end
+
+    bindTheme(function(t, i)
+        paint(head, {BackgroundColor3 = t.Bg}, i)
+        paint(headStroke, {Color = t.Border}, i)
+        for _, ob in ipairs(optButtons) do
+            paint(ob.btn, {BackgroundColor3 = t.Bg}, i)
+        end
+        head.TextColor3 = t.Text
+        refresh()
+    end)
+
+    table.insert(ui.settingUpdaters, refresh)
+    return row
+end
+
+-- ==========================================
+-- ВКЛАДКА: ОСНОВНОЕ
+-- ==========================================
+createInteractiveCard("Полет (Fly)", ui.tabs.Main, "flying", function(val)
+    if val then
+        local _, hrp, hum = getCharacterElements()
+        if hrp then
+            active.bodyVelocity = Instance.new("BodyVelocity", hrp)
+            active.bodyVelocity.MaxForce = Vector3.new(1e5, 1e5, 1e5)
+            active.bodyGyro = Instance.new("BodyGyro", hrp)
+            active.bodyGyro.MaxTorque = Vector3.new(1e5, 1e5, 1e5)
+            hum:ChangeState(Enum.HumanoidStateType.Physics)
+        end
+    else
+        local _, _, hum = getCharacterElements()
+        if hum then hum:ChangeState(Enum.HumanoidStateType.GettingUp) end
+        if active.bodyVelocity then active.bodyVelocity:Destroy() active.bodyVelocity = nil end
+        if active.bodyGyro then active.bodyGyro:Destroy() active.bodyGyro = nil end
+    end
+end)
+
+createInteractiveCard("Платформа (AirWalk)", ui.tabs.Main, "platformActive", function(val)
+    if not val and active.platformPart then
+        active.platformPart:Destroy()
+        active.platformPart = nil
+        active.platformY = nil
+    end
+end)
+
+createInteractiveCard("Спидхак (Speed)", ui.tabs.Main, "speedhackActive", function(val)
+    local _, _, hum = getCharacterElements()
+    if hum then hum.WalkSpeed = val and state.walkSpeedVal or 16 end
+end)
+
+createInteractiveCard("Высокий Прыжок", ui.tabs.Main, "highJump", function(val)
+    local _, _, hum = getCharacterElements()
+    if hum then
+        hum.UseJumpPower = true
+        hum.JumpPower = val and state.jumpPowerVal or 50
+    end
+end)
+
+createInteractiveCard("Откидывание (Fling)", ui.tabs.Main, "flingActive", function(val)
+    local _, hrp = getCharacterElements()
+    if not hrp then return end
+
+    if val then
+        active.flingSpin = Instance.new("BodyAngularVelocity")
+        active.flingSpin.MaxTorque = Vector3.new(0, math.huge, 0)
+        active.flingSpin.AngularVelocity = Vector3.new(0, 150000, 0)
+        active.flingSpin.Parent = hrp
+    else
+        if active.flingSpin then active.flingSpin:Destroy() active.flingSpin = nil end
+        hrp.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+        hrp.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+    end
+end)
+
+createInteractiveCard("Сквозь Стены (Noclip)", ui.tabs.Main, "noclip", function(val)
+    if val then
+        connections.noclip = RunService.Stepped:Connect(function()
+            local char = player.Character
+            if char then
+                for _, part in ipairs(char:GetDescendants()) do
+                    if part:IsA("BasePart") then part.CanCollide = false end
+                end
+            end
+        end)
+    else
+        cleanupConnection("noclip")
+    end
+end)
+
+createInteractiveCard("Невидимость", ui.tabs.Main, "invisible", function(val)
+    local char = player.Character
+    if char then
+        for _, obj in ipairs(char:GetDescendants()) do
+            if obj:IsA("BasePart") or obj:IsA("Decal") then
+                obj.Transparency = val and 1 or 0
+            end
+        end
+    end
+end)
+
+createInteractiveCard("Лечь на Землю", ui.tabs.Main, "lyingDown", function(val)
+    local _, _, hum = getCharacterElements()
+    if hum then
+        hum.Sit = val
+        if val then hum:ChangeState(Enum.HumanoidStateType.Ragdoll) else hum:ChangeState(Enum.HumanoidStateType.GettingUp) end
+    end
+end)
+
+createInteractiveCard("Разблокировать Мышь", ui.tabs.Main, "cursorUnlocked", function(val)
+    UserInputService.MouseBehavior = val and Enum.MouseBehavior.Default or Enum.MouseBehavior.LockCenter
+end)
+
+do
+    local _, themeBtn = createSimpleButton("Сменить Тему", ui.tabs.Main, function()
+        state.currentThemeIndex = (state.currentThemeIndex % #themes) + 1
+        applyTheme()
+        for _, u in pairs(ui.settingUpdaters) do u() end
+        notify("Тема: " .. themes[state.currentThemeIndex].Name, nil, 2, "ui_theme")
+    end)
+    bindTheme(function(t) themeBtn.Text = "Тема: " .. t.Name end)
+end
+
+createSimpleButton("Респавн Персонажа", ui.tabs.Main, function()
+    local _, _, hum = getCharacterElements()
+    if hum then hum.Health = 0 end
+end)
+
+-- ==========================================
+-- ВЕРХНЯЯ ИНФО-ПАНЕЛЬ:  [иконка] Текущий   Игра | FPS | Пинг
+-- (по центру сверху, как на референсе; включается во вкладке "Визуалы")
+-- ==========================================
+do
+    local bar = Instance.new("Frame")
+    bar.Name = "InfoBar"
+    bar.AnchorPoint = Vector2.new(0.5, 0)
+    bar.Position = UDim2.new(0.5, 0, 0, 10)
+    bar.Size = UDim2.new(0, 0, 0, 26)
+    bar.AutomaticSize = Enum.AutomaticSize.X
+    bar.BackgroundTransparency = 0.05
+    bar.BorderSizePixel = 0
+    bar.Visible = state.hudTopBar
+    bar.ZIndex = 50
+    bar.Parent = ui.screenGui
+    Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 10)
+    local barStroke = Instance.new("UIStroke", bar)
+    barStroke.Thickness = 1
+    ui.infoBar = bar
+
+    bindTheme(function(t, i)
+        paint(bar, {BackgroundColor3 = t.Sidebar}, i)
+        paint(barStroke, {Color = t.Border}, i)
+    end)
+
+    local layout = Instance.new("UIListLayout", bar)
+    layout.FillDirection = Enum.FillDirection.Horizontal
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+    layout.VerticalAlignment = Enum.VerticalAlignment.Center
+    layout.Padding = UDim.new(0, 7)
+
+    local pad = Instance.new("UIPadding", bar)
+    pad.PaddingLeft = UDim.new(0, 10)
+    pad.PaddingRight = UDim.new(0, 12)
+
+    local order = 0
+    local function nextOrder()
+        order = order + 1
+        return order
+    end
+
+    local function makeText(text, font)
+        local l = Instance.new("TextLabel")
+        l.Size = UDim2.new(0, 0, 1, 0)
+        l.AutomaticSize = Enum.AutomaticSize.X
+        l.BackgroundTransparency = 1
+        l.Font = font
+        l.TextSize = 10
+        l.Text = text
+        l.LayoutOrder = nextOrder()
+        l.Parent = bar
+        return l
+    end
+
+    local function makeDivider()
+        local d = Instance.new("Frame")
+        d.Size = UDim2.new(0, 1, 0, 10)
+        d.BackgroundTransparency = 0.5
+        d.BorderSizePixel = 0
+        d.LayoutOrder = nextOrder()
+        d.Parent = bar
+        bindTheme(function(t, i) paint(d, {BackgroundColor3 = t.SubText}, i) end)
+        return d
+    end
+
+    -- иконка (зелёный "смайл")
+    local icon = Instance.new("Frame")
+    icon.Size = UDim2.new(0, 14, 0, 14)
+    icon.BackgroundColor3 = Color3.fromRGB(70, 215, 110)
+    icon.BorderSizePixel = 0
+    icon.LayoutOrder = nextOrder()
+    icon.Parent = bar
+    Instance.new("UICorner", icon).CornerRadius = UDim.new(0, 4)
+    for _, x in ipairs({3, 8}) do
+        local eye = Instance.new("Frame")
+        eye.Size = UDim2.new(0, 3, 0, 3)
+        eye.Position = UDim2.new(0, x, 0, 4)
+        eye.BackgroundColor3 = Color3.fromRGB(14, 20, 16)
+        eye.BorderSizePixel = 0
+        eye.Parent = icon
+    end
+    local mouth = Instance.new("Frame")
+    mouth.Size = UDim2.new(0, 6, 0, 2)
+    mouth.Position = UDim2.new(0, 4, 0, 9)
+    mouth.BackgroundColor3 = Color3.fromRGB(14, 20, 16)
+    mouth.BorderSizePixel = 0
+    mouth.Parent = icon
+
+    local lblCurrent = makeText("Текущий", Enum.Font.GothamMedium)
+
+    local spacer = Instance.new("Frame")
+    spacer.Size = UDim2.new(0, 16, 0, 1)
+    spacer.BackgroundTransparency = 1
+    spacer.LayoutOrder = nextOrder()
+    spacer.Parent = bar
+
+    -- название игры (обрезаем длинное)
+    local gameName = tostring(game.Name or "Roblox")
+    local gameLen = utf8.len(gameName)
+    if gameLen and gameLen > 24 then
+        gameName = gameName:sub(1, utf8.offset(gameName, 24) - 1) .. "…"
+    end
+
+    local segGame = makeText(gameName, Enum.Font.GothamMedium)
+    makeDivider()
+    local segFps = makeText("-- FPS", Enum.Font.GothamBold)
+    makeDivider()
+    local segPing = makeText("-- ms", Enum.Font.GothamBold)
+
+    bindTheme(function(t, i)
+        paint(lblCurrent, {TextColor3 = t.SubText}, i)
+        paint(segGame, {TextColor3 = t.Text}, i)
+        paint(segFps, {TextColor3 = t.Text}, i)
+        paint(segPing, {TextColor3 = t.Text}, i)
+    end)
+
+    local function getPing()
+        local ok, v = pcall(function()
+            return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+        end)
+        return (ok and tonumber(v)) and math.floor(v + 0.5) or 0
+    end
+
+    -- счётчик кадров
+    local frames, lastTick = 0, os.clock()
+    connections.infoFps = RunService.Heartbeat:Connect(function()
+        frames = frames + 1
+    end)
+
+    task.spawn(function()
+        while bar.Parent do
+            task.wait(0.5)
+            local now = os.clock()
+            local fps = math.floor(frames / math.max(now - lastTick, 0.001) + 0.5)
+            frames, lastTick = 0, now
+            if bar.Visible then
+                segFps.Text = tostring(fps) .. " FPS"
+                segPing.Text = tostring(getPing()) .. " ms"
+            end
+        end
+        cleanupConnection("infoFps")
+    end)
+end
+
+-- ==========================================
+-- ВИЗУАЛЫ (эффекты мира) + СКИНЫ (эффекты персонажа)
+-- ==========================================
+local function toggleSnow(enabled)
+    if enabled then
+        local _, hrp = getCharacterElements()
+        if not hrp then return end
+
+        if active.snowEmitterPart then
+            active.snowEmitterPart:Destroy()
+            active.snowEmitterPart = nil
+        end
+
+        local emitterPart = Instance.new("Part")
+        emitterPart.Name = "XenoSnowPart"
+        emitterPart.Size = Vector3.new(80, 1, 80)
+        emitterPart.Transparency = 1
+        emitterPart.CanCollide = false
+        emitterPart.CanTouch = false
+        emitterPart.CanQuery = false
+        emitterPart.CastShadow = false
+        emitterPart.Anchored = true
+        emitterPart.CFrame = CFrame.new(hrp.Position.X, hrp.Position.Y + 18, hrp.Position.Z)
+        emitterPart.Parent = Workspace
+        active.snowEmitterPart = emitterPart
+
+        local emitter = Instance.new("ParticleEmitter")
+        emitter.Name = "SnowEmitter"
+        emitter.Rate = 180
+        emitter.Speed = NumberRange.new(14, 22)
+        emitter.Lifetime = NumberRange.new(3.5, 5.5)
+        emitter.EmissionDirection = Enum.NormalId.Bottom
+        emitter.SpreadAngle = Vector2.new(35, 35)
+        emitter.Acceleration = Vector3.new(-3, -16, 2)
+        emitter.Drag = 0.5
+        emitter.Rotation = NumberRange.new(0, 360)
+        emitter.RotSpeed = NumberRange.new(-60, 60)
+
+        emitter.Size = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0.7),
+            NumberSequenceKeypoint.new(0.5, 1.2),
+            NumberSequenceKeypoint.new(1, 0.5)
+        })
+
+        emitter.LightEmission = 1
+        emitter.LightInfluence = 0
+        emitter.Texture = "rbxasset://textures/particles/sparkles_main.dds"
+        emitter.Color = ColorSequence.new(Color3.fromRGB(255, 255, 255))
+        emitter.Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0.1),
+            NumberSequenceKeypoint.new(0.8, 0.2),
+            NumberSequenceKeypoint.new(1, 1)
+        })
+
+        emitter.Parent = emitterPart
+        emitter:Emit(70)
+
+        connections.snowFollow = RunService.RenderStepped:Connect(function()
+            local _, curHrp = getCharacterElements()
+            if curHrp and active.snowEmitterPart and active.snowEmitterPart.Parent then
+                active.snowEmitterPart.CFrame = CFrame.new(curHrp.Position.X, curHrp.Position.Y + 18, curHrp.Position.Z)
+            end
+        end)
+    else
+        cleanupConnection("snowFollow")
+        if active.snowEmitterPart then
+            active.snowEmitterPart:Destroy()
+            active.snowEmitterPart = nil
+        end
+    end
+end
+
+local function toggleShaders(enabled)
+    if enabled then
+        local cc = Instance.new("ColorCorrectionEffect", Lighting)
+        cc.Brightness = 0.04
+        cc.Contrast = 0.25
+        cc.Saturation = 0.35
+        local bloom = Instance.new("BloomEffect", Lighting)
+        bloom.Intensity = 0.65
+        bloom.Size = 24
+        bloom.Threshold = 0.8
+        active.shaderEffects = {cc, bloom}
+    else
+        for _, effect in ipairs(active.shaderEffects) do effect:Destroy() end
+        active.shaderEffects = {}
+    end
+end
+
+local function toggleChinaHat(val)
+    if not val and active.chinaHatPart then
+        active.chinaHatPart:Destroy()
+        active.chinaHatPart = nil
+    end
+end
+
+local function toggleTrail(val)
+    if val then
+        local _, hrp = getCharacterElements()
+        if not hrp then return end
+        active.trailAtt0 = Instance.new("Attachment", hrp)
+        active.trailAtt0.Position = Vector3.new(0, 1.4, 0)
+        active.trailAtt1 = Instance.new("Attachment", hrp)
+        active.trailAtt1.Position = Vector3.new(0, -1.4, 0)
+
+        active.trail = Instance.new("Trail", hrp)
+        active.trail.Attachment0 = active.trailAtt0
+        active.trail.Attachment1 = active.trailAtt1
+        active.trail.Lifetime = 0.55
+        active.trail.LightEmission = 0.8
+        active.trail.Color = ColorSequence.new(themes[state.currentThemeIndex].Accent)
+    else
+        if active.trail then active.trail:Destroy() active.trail = nil end
+        if active.trailAtt0 then active.trailAtt0:Destroy() active.trailAtt0 = nil end
+        if active.trailAtt1 then active.trailAtt1:Destroy() active.trailAtt1 = nil end
+    end
+end
+
+local function toggleOrbit(val)
+    if not val then
+        for _, orb in ipairs(active.orbitParts) do orb:Destroy() end
+        active.orbitParts = {}
+    end
+end
+
+createSectionTitle(ui.tabs.Visuals, "МИР И ЭФФЕКТЫ")
+createInteractiveCard("Падающие Снежинки", ui.tabs.Visuals, "snowActive", toggleSnow)
+createInteractiveCard("Шейдеры (RTX Bloom)", ui.tabs.Visuals, "shadersActive", toggleShaders)
+createInteractiveCard("Призрачный След (Ghost)", ui.tabs.Visuals, "ghostTrail")
+createInteractiveCard("Орбитальные Сферы", ui.tabs.Visuals, "orbitSpheres", toggleOrbit)
+
+createSectionTitle(ui.tabs.Visuals, "HUD")
+createInteractiveCard("Верхняя Инфо-панель", ui.tabs.Visuals, "hudTopBar", function(val)
+    if ui.infoBar then ui.infoBar.Visible = val end
+end)
+
+createSectionTitle(ui.tabs.RivalsSkins, "СКИН ПЕРСОНАЖА")
+createInteractiveCard("RGB Персонаж (Rainbow)", ui.tabs.RivalsSkins, "rainbowChar")
+createInteractiveCard("Чайна Хэт (China Hat)", ui.tabs.RivalsSkins, "chinaHat", toggleChinaHat)
+createInteractiveCard("Неоновый След (Trail)", ui.tabs.RivalsSkins, "trailActive", toggleTrail)
+
+-- ==========================================
+-- RIVALS: СКИНЫ ОРУЖИЯ (Skin Changer)
+-- Клиентский: меняет вид оружия только ДЛЯ ВАС
+-- ==========================================
+do
+    local tab = ui.tabs.RivalsSkins
+    local cfg = state.skinConfig
+
+    local SKIN_SCAN_INTERVAL = 0.25
+
+    local SKIN_PRESETS = {
+        {key = "Original", label = "Оригинал (без скина)", original = true},
+        {key = "Gold", label = "Золото", material = Enum.Material.Metal, color = Color3.fromRGB(255, 193, 50), reflectance = 0.3},
+        {key = "Chrome", label = "Хром", material = Enum.Material.Metal, color = Color3.fromRGB(225, 230, 240), reflectance = 0.5},
+        {key = "Obsidian", label = "Обсидиан", material = Enum.Material.SmoothPlastic, color = Color3.fromRGB(18, 18, 24), reflectance = 0.15},
+        {key = "Crimson", label = "Багровый", material = Enum.Material.Metal, color = Color3.fromRGB(190, 24, 36), reflectance = 0.15},
+        {key = "Ice", label = "Лёд", material = Enum.Material.Ice, color = Color3.fromRGB(140, 215, 255)},
+        {key = "NeonCyan", label = "Неон (голубой)", material = Enum.Material.Neon, color = Color3.fromRGB(0, 230, 255)},
+        {key = "NeonPink", label = "Неон (розовый)", material = Enum.Material.Neon, color = Color3.fromRGB(255, 60, 170)},
+        {key = "Theme", label = "Цвет темы меню", material = Enum.Material.Neon, theme = true},
+        {key = "Lava", label = "Лава (анимация)", material = Enum.Material.Neon, anim = "lava"},
+        {key = "Galaxy", label = "Галактика (анимация)", material = Enum.Material.Neon, anim = "galaxy"},
+        {key = "Rainbow", label = "Радуга (анимация)", material = Enum.Material.Neon, anim = "rainbow"},
+        {key = "Glass", label = "Стекло", material = Enum.Material.Glass, color = Color3.fromRGB(170, 225, 255), transparency = 0.35, reflectance = 0.1},
+        {key = "Hologram", label = "Голограмма", material = Enum.Material.ForceField, color = Color3.fromRGB(0, 255, 220), transparency = 0.2},
+        {key = "Custom", label = "Своя текстура (ID)", material = Enum.Material.SmoothPlastic, color = Color3.fromRGB(255, 255, 255), custom = true},
+    }
+
+    local SKIN_WEAPONS = {
+        "Assault Rifle", "Burst Rifle", "Handgun", "Revolver", "Shotgun", "Sniper", "Uzi", "Minigun",
+        "RPG", "Grenade Launcher", "Flamethrower", "Energy Rifle", "Gunblade", "Exogun", "Paintball Gun",
+        "Crossbow", "Bow", "Slingshot", "Flare Gun", "Knife", "Katana", "Scythe", "Chainsaw",
+        "Daggers", "Battle Axe", "Maul", "Trowel", "Keytar", "Fists",
+    }
+
+    local function normName(s)
+        return (tostring(s):lower():gsub("[^%w]", ""))
+    end
+
+    local SKIN_BY_KEY = {}
+    local skinOptions = {}
+    for _, s in ipairs(SKIN_PRESETS) do
+        SKIN_BY_KEY[s.key] = s
+        table.insert(skinOptions, {label = s.label, value = s.key})
+    end
+
+    local weaponOptions = {{label = "Все оружие", value = "All"}}
+    local WEAPON_BY_NORM, WEAPON_NORMS = {}, {}
+    for _, w in ipairs(SKIN_WEAPONS) do
+        local n = normName(w)
+        WEAPON_BY_NORM[n] = w
+        table.insert(WEAPON_NORMS, n)
+        table.insert(weaponOptions, {label = w, value = w})
+    end
+    table.sort(WEAPON_NORMS, function(a, b) return #a > #b end)
+
+    local function matchWeaponLoose(name)
+        local n = normName(name)
+        if WEAPON_BY_NORM[n] then return WEAPON_BY_NORM[n] end
+        for _, key in ipairs(WEAPON_NORMS) do
+            if #key >= 4 and n:find(key, 1, true) then return WEAPON_BY_NORM[key] end
+        end
+        return nil
+    end
+
+    local function detectRootWeapon(root)
+        local found = matchWeaponLoose(root.Name)
+        if found then return found end
+        for _, attr in ipairs({"Weapon", "WeaponName", "Gun", "Item", "ItemName", "Tool"}) do
+            local v = root:GetAttribute(attr)
+            if type(v) == "string" then
+                found = matchWeaponLoose(v)
+                if found then return found end
+            end
+        end
+        return nil
+    end
+
+    local function weaponOfPart(part, root, rootWeapon)
+        local p = part.Parent
+        while p and p ~= root do
+            local w = matchWeaponLoose(p.Name)
+            if w then return w end
+            p = p.Parent
+        end
+        return rootWeapon
+    end
+
+    local ARM_EXACT = {
+        arm = true, arms = true, hand = true, hands = true, lefthand = true, righthand = true,
+        larm = true, rarm = true, leftarm = true, rightarm = true, viewarms = true,
+    }
+    local ARM_WORDS = {"upperarm", "lowerarm", "forearm", "glove", "sleeve", "finger", "wrist", "elbow", "leftarm", "rightarm"}
+
+    local function isArmPart(part, root)
+        local n = normName(part.Name)
+        if ARM_EXACT[n] then return true end
+        for _, w in ipairs(ARM_WORDS) do
+            if n:find(w, 1, true) then return true end
+        end
+        local p = part.Parent
+        while p and p ~= root do
+            if ARM_EXACT[normName(p.Name)] then return true end
+            p = p.Parent
+        end
+        return false
+    end
+
+    local function skinColor(def, now)
+        local speed = cfg.animSpeed or 1
+        if def.theme then
+            return themes[state.currentThemeIndex].Accent
+        elseif def.anim == "rainbow" then
+            return Color3.fromHSV((now * 0.2 * speed) % 1, 0.85, 1)
+        elseif def.anim == "lava" then
+            local a = (math.sin(now * 2.4 * speed) + 1) / 2
+            return Color3.fromRGB(255, math.floor(50 + a * 120), 0)
+        elseif def.anim == "galaxy" then
+            local a = (math.sin(now * 1.5 * speed) + 1) / 2
+            return Color3.fromHSV(0.70 + a * 0.12, 0.85, 0.55 + a * 0.45)
+        end
+        return def.color or Color3.fromRGB(255, 255, 255)
+    end
+
+    local function normalizeTexture(s)
+        local id = tostring(s or ""):match("%d+")
+        return id and ("rbxassetid://" .. id) or ""
+    end
+
+    local function skinForWeapon(weapon)
+        if weapon and cfg.perWeapon[weapon] then return cfg.perWeapon[weapon] end
+        return cfg.skin
+    end
+
+    local skinBackup = setmetatable({}, {__mode = "k"})
+    local skinTracked = {}
+    local skinDirty = true
+    local skinAcc = 0
+    local skinErrWarned = false
+    local skinVmWatched = nil
+
+    local function restorePart(part)
+        local b = skinBackup[part]
+        if not b then return end
+        skinBackup[part] = nil
+        if not part.Parent then return end
+        pcall(function()
+            part.Color = b.Color
+            part.Material = b.Material
+            part.Reflectance = b.Reflectance
+            if b.tTouched then part.Transparency = b.Transparency end
+            if b.hasTex then part.TextureID = b.TextureID end
+            if b.mesh and b.mesh.Parent then b.mesh.TextureId = b.meshTex end
+            if b.sa and not part:FindFirstChildOfClass("SurfaceAppearance") then b.sa.Parent = part end
+        end)
+    end
+
+    local function restoreAllSkins()
+        for part in pairs(skinBackup) do restorePart(part) end
+        skinTracked = {}
+    end
+
+    local function applyPart(part, def, color, tex)
+        local b = skinBackup[part]
+        if not b then
+            b = {
+                Color = part.Color,
+                Material = part.Material,
+                Reflectance = part.Reflectance,
+                Transparency = part.Transparency,
+            }
+            if part:IsA("MeshPart") then
+                b.hasTex = true
+                b.TextureID = part.TextureID
+            end
+            local sm = part:FindFirstChildOfClass("SpecialMesh")
+            if sm then
+                b.mesh = sm
+                b.meshTex = sm.TextureId
+            end
+            skinBackup[part] = b
+        end
+
+        local sa = part:FindFirstChildOfClass("SurfaceAppearance")
+        if sa then
+            b.sa = sa
+            sa.Parent = nil
+        end
+
+        if def.material and part.Material ~= def.material then part.Material = def.material end
+        local refl = def.reflectance or 0
+        if part.Reflectance ~= refl then part.Reflectance = refl end
+        if part.Color ~= color then part.Color = color end
+
+        if b.hasTex and part.TextureID ~= tex then part.TextureID = tex end
+        if b.mesh and b.mesh.Parent and b.mesh.TextureId ~= tex then b.mesh.TextureId = tex end
+
+        local tr = def.transparency or 0
+        if tr > 0 then
+            local target = math.max(b.Transparency, tr)
+            if part.Transparency ~= target then part.Transparency = target end
+            b.tTouched = true
+        elseif b.tTouched then
+            part.Transparency = b.Transparency
+            b.tTouched = false
+        end
+    end
+
+    local function belongsToOtherPlayer(name)
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= player and (p.Name == name or p.DisplayName == name) then return true end
+        end
+        return false
+    end
+
+    local function collectSkinRoots()
+        local roots = {}
+
+        local function addChildren(container, skipOthers)
+            for _, c in ipairs(container:GetChildren()) do
+                if (c:IsA("Model") or c:IsA("Folder") or c:IsA("Tool"))
+                    and not (skipOthers and belongsToOtherPlayer(c.Name)) then
+                    table.insert(roots, c)
+                end
+            end
+        end
+
+        local vm = Workspace:FindFirstChild("ViewModels")
+        if vm then addChildren(vm, true) end
+
+        local cam = Workspace.CurrentCamera
+        if cam then addChildren(cam, false) end
+        if cfg.character then
+            local char = player.Character
+            if char then
+                for _, c in ipairs(char:GetChildren()) do
+                    if c:IsA("Tool") or (c:IsA("Model") and not c:FindFirstChildOfClass("Humanoid")) then
+                        table.insert(roots, c)
+                    end
+                end
+            end
+        end
+        return roots
+    end
+
+    local function scanSkins()
+        local now = os.clock()
+        local tex = normalizeTexture(cfg.customTexture)
+        local seen, tracked = {}, {}
+
+        for _, root in ipairs(collectSkinRoots()) do
+            local rootWeapon = detectRootWeapon(root)
+            for _, d in ipairs(root:GetDescendants()) do
+                if d:IsA("BasePart") and d.Name ~= "HumanoidRootPart" and d.Transparency < 0.99
+                    and (cfg.affectArms or not isArmPart(d, root)) then
+                    local def = SKIN_BY_KEY[skinForWeapon(weaponOfPart(d, root, rootWeapon))]
+                    if def and not def.original and not (def.custom and tex == "") then
+                        applyPart(d, def, skinColor(def, now), def.custom and tex or "")
+                        seen[d] = true
+                        table.insert(tracked, {part = d, def = def})
+                    end
+                end
+            end
+        end
+
+        for part in pairs(skinBackup) do
+            if not seen[part] then restorePart(part) end
+        end
+        skinTracked = tracked
+    end
+
+    local function animateSkins()
+        local now = os.clock()
+        local cache = {}
+        for _, e in ipairs(skinTracked) do
+            local def = e.def
+            if (def.anim or def.theme) and e.part.Parent then
+                local c = cache[def]
+                if not c then
+                    c = skinColor(def, now)
+                    cache[def] = c
+                end
+                e.part.Color = c
+            end
+        end
+    end
+
+    local function skinStep(dt)
+        if not (ui.screenGui and ui.screenGui.Parent) then
+            cleanupConnection("skinLoop")
+            cleanupConnection("skinCam")
+            cleanupConnection("skinVm")
+            skinVmWatched = nil
+            restoreAllSkins()
+            return
+        end
+        if not state.skinChanger then return end
+
+        local vm = Workspace:FindFirstChild("ViewModels")
+        if vm ~= skinVmWatched then
+            cleanupConnection("skinVm")
+            skinVmWatched = vm
+            if vm then
+                connections.skinVm = vm.DescendantAdded:Connect(function() skinDirty = true end)
+            end
+            skinDirty = true
+        end
+
+        skinAcc = skinAcc + dt
+        if skinAcc >= SKIN_SCAN_INTERVAL or (skinDirty and skinAcc >= 0.05) then
+            skinAcc = 0
+            skinDirty = false
+            local ok, err = pcall(scanSkins)
+            if not ok and not skinErrWarned then
+                skinErrWarned = true
+                warn("[XenoHub] skins: " .. tostring(err))
+            end
+        end
+        animateSkins()
+    end
+
+    local function requestSkinScan()
+        skinDirty = true
+        skinAcc = SKIN_SCAN_INTERVAL
+    end
+
+    local function setSkinChanger(val)
+        cleanupConnection("skinLoop")
+        cleanupConnection("skinCam")
+        cleanupConnection("skinVm")
+        skinVmWatched = nil
+        if val then
+            requestSkinScan()
+            skinErrWarned = false
+            connections.skinLoop = RunService.Heartbeat:Connect(skinStep)
+            local cam = Workspace.CurrentCamera
+            if cam then
+                connections.skinCam = cam.DescendantAdded:Connect(function() skinDirty = true end)
+            end
+        else
+            restoreAllSkins()
+        end
+    end
+
+    local function dumpSkinTargets()
+        warn("[XenoHub] ===== Диагностика Skin Changer =====")
+
+        local cam = Workspace.CurrentCamera
+        local camNames = {}
+        if cam then
+            for _, c in ipairs(cam:GetChildren()) do
+                table.insert(camNames, c.ClassName .. ":" .. c.Name)
+            end
+        end
+        warn("[XenoHub] Camera children: " .. (#camNames > 0 and table.concat(camNames, ", ") or "(пусто)"))
+
+        local viewLike = {}
+        for _, c in ipairs(Workspace:GetChildren()) do
+            if c.Name:lower():find("view") then table.insert(viewLike, c.ClassName .. ":" .. c.Name) end
+        end
+        if #viewLike > 0 then
+            warn("[XenoHub] Workspace (имя содержит 'view'): " .. table.concat(viewLike, ", "))
+        end
+
+        local vm = Workspace:FindFirstChild("ViewModels")
+        if vm then
+            local names = {}
+            for _, c in ipairs(vm:GetChildren()) do
+                local tag = c.ClassName .. ":" .. c.Name
+                if belongsToOtherPlayer(c.Name) then tag = tag .. " (чужой - пропущен)" end
+                table.insert(names, tag)
+            end
+            warn("[XenoHub] Workspace.ViewModels (" .. vm.ClassName .. ") children: " ..
+                (#names > 0 and table.concat(names, ", ") or "(пусто)"))
+        end
+
+        local roots = collectSkinRoots()
+        if #roots == 0 then
+            notify("Вьюмодель не найдена - возьмите оружие в руки. Детали: F9", "warn", 5, "ui_skindbg")
+        else
+            notify(string.format("Объектов: %d  •  окрашено частей: %d%s  •  детали: F9", #roots, #skinTracked,
+                state.skinChanger and "" or " (Skin Changer выключен)"), nil, 5, "ui_skindbg")
+        end
+    end
+
+    local function createStepper(title, parentTab, options, getKey, setKey)
+        local row = newRow(parentTab, 32)
+        local label = makeRowLabel(row, title, 12, 0)
+        label.Size = UDim2.new(0.4, -12, 1, 0)
+
+        local holder = Instance.new("Frame")
+        holder.Size = UDim2.new(0.57, -12, 0, 22)
+        holder.Position = UDim2.new(0.43, 0, 0.5, -11)
+        holder.BackgroundTransparency = 1
+        holder.Parent = row
+
+        local function makeArrow(text, anchorX)
+            local b = Instance.new("TextButton")
+            b.Size = UDim2.new(0, 24, 1, 0)
+            b.AnchorPoint = Vector2.new(anchorX, 0)
+            b.Position = UDim2.new(anchorX, 0, 0, 0)
+            b.AutoButtonColor = false
+            b.Text = text
+            b.Font = Enum.Font.GothamBold
+            b.TextSize = 10
+            b.Parent = holder
+            Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
+            local s = Instance.new("UIStroke", b)
+            s.Thickness = 1
+            return b, s
+        end
+        local prevBtn, prevStroke = makeArrow("◀", 0)
+        local nextBtn, nextStroke = makeArrow("▶", 1)
+
+        local valLbl = Instance.new("TextLabel")
+        valLbl.Size = UDim2.new(1, -56, 1, 0)
+        valLbl.Position = UDim2.new(0, 28, 0, 0)
+        valLbl.BackgroundTransparency = 1
+        valLbl.Font = Enum.Font.GothamBold
+        valLbl.TextSize = 9
+        valLbl.TextTruncate = Enum.TextTruncate.AtEnd
+        valLbl.Parent = holder
+
+        local function index()
+            local cur = getKey()
+            for i, o in ipairs(options) do
+                if o.value == cur then return i end
+            end
+            return 1
+        end
+        local function refresh()
+            valLbl.Text = options[index()].label
+        end
+        local function step(delta)
+            local i = ((index() - 1 + delta) % #options) + 1
+            setKey(options[i].value)
+            refresh()
+        end
+        prevBtn.Activated:Connect(function() step(-1) end)
+        nextBtn.Activated:Connect(function() step(1) end)
+
+        bindTheme(function(t, i)
+            paint(prevBtn, {BackgroundColor3 = t.Bg, TextColor3 = t.Text}, i)
+            paint(nextBtn, {BackgroundColor3 = t.Bg, TextColor3 = t.Text}, i)
+            paint(prevStroke, {Color = t.Border}, i)
+            paint(nextStroke, {Color = t.Border}, i)
+            paint(valLbl, {TextColor3 = t.Accent}, i)
+        end)
+        table.insert(ui.settingUpdaters, refresh)
+        refresh()
+        return row
+    end
+
+    local function refreshSettingUi()
+        for _, u in pairs(ui.settingUpdaters) do u() end
+    end
+
+    createSectionTitle(tab, "СКИНЫ ОРУЖИЯ")
+    createInteractiveCard("Skin Changer (Оружие)", tab, "skinChanger", setSkinChanger)
+
+    createStepper("Оружие", tab, weaponOptions,
+        function() return cfg.editWeapon end,
+        function(v)
+            cfg.editWeapon = v
+            refreshSettingUi()
+        end)
+
+    createDropdown("Скин", tab, skinOptions,
+        function()
+            if cfg.editWeapon == "All" then return cfg.skin end
+            return cfg.perWeapon[cfg.editWeapon] or cfg.skin
+        end,
+        function(v)
+            local scope = "Все оружие"
+            if cfg.editWeapon == "All" then
+                cfg.skin = v
+            else
+                cfg.perWeapon[cfg.editWeapon] = v
+                scope = cfg.editWeapon
+            end
+            requestSkinScan()
+            notify("Скин: " .. SKIN_BY_KEY[v].label .. "  •  " .. scope, nil, 2, "ui_skin")
+        end)
+
+    createOptionCheckbox("Красить руки (вьюмодель)", tab, cfg, "affectArms")
+    createOptionCheckbox("Оружие на персонаже (3-е лицо)", tab, cfg, "character")
+    createSlider("Скорость анимации скинов", tab, 0.2, 3, 0.1,
+        function() return cfg.animSpeed end,
+        function(v) cfg.animSpeed = v end,
+        "%.1fx")
+
+    do
+        local row = newRow(tab, 32)
+        local lbl = makeRowLabel(row, "Своя текстура (ID)", 12, 0)
+        lbl.Size = UDim2.new(0.4, -12, 1, 0)
+
+        local box = Instance.new("TextBox")
+        box.Size = UDim2.new(0.57, -12, 0, 22)
+        box.Position = UDim2.new(0.43, 0, 0.5, -11)
+        box.Font = Enum.Font.GothamMedium
+        box.TextSize = 9
+        box.ClearTextOnFocus = false
+        box.PlaceholderText = "rbxassetid://... или число"
+        box.Text = cfg.customTexture or ""
+        box.Parent = row
+        Instance.new("UICorner", box).CornerRadius = UDim.new(0, 5)
+        local boxStroke = Instance.new("UIStroke", box)
+        boxStroke.Thickness = 1
+
+        bindTheme(function(t, i)
+            paint(box, {BackgroundColor3 = t.Bg, TextColor3 = t.Text}, i)
+            box.PlaceholderColor3 = t.SubText
+            paint(boxStroke, {Color = t.Border}, i)
+        end)
+
+        box.FocusLost:Connect(function()
+            cfg.customTexture = box.Text
+            requestSkinScan()
+            local id = normalizeTexture(box.Text)
+            if id == "" then
+                notify("Своя текстура: ID не указан", "warn", 2.5, "ui_skin")
+            else
+                notify("Текстура: " .. id, nil, 2.5, "ui_skin")
+            end
+        end)
+        table.insert(ui.settingUpdaters, function() box.Text = cfg.customTexture or "" end)
+    end
+
+    createSimpleButton("Сбросить все скины", tab, function()
+        cfg.skin = "Original"
+        cfg.perWeapon = {}
+        refreshSettingUi()
+        requestSkinScan()
+        notify("Скины сброшены (оригинал)", "off", 2, "ui_skin")
+    end)
+    createSimpleButton("Диагностика вьюмодели", tab, dumpSkinTargets)
+end
+
+-- ==========================================
+-- RIVALS: АИМБОТ & БОЙ
+-- ==========================================
+do
+    local tab = ui.tabs.RivalsCombat
+
+    createSectionTitle(tab, "АИМБОТ")
+    createInteractiveCard("Включить Aimbot", tab, "rivalsAimbot")
+    createSlider("Плавность (Smoothness)", tab, 0.05, 1, 0.05,
+        function() return state.aimbotConfig.smoothness end,
+        function(v) state.aimbotConfig.smoothness = v end,
+        function(v) return string.format("%d%%", math.floor(v * 100 + 0.5)) end)
+    createSlider("Радиус (FOV)", tab, 60, 700, 10,
+        function() return state.aimbotConfig.fov end,
+        function(v) state.aimbotConfig.fov = v end,
+        "%d px")
+
+    createInteractiveCard("Silent Aim", tab, "silentAim")
+    createDropdown("Кость для наведения", tab, {
+        {label = "Голова", value = "Head"},
+        {label = "Тело", value = "HumanoidRootPart"},
+        {label = "Грудь", value = "UpperTorso"},
+    }, function() return state.aimbotConfig.aimPart end,
+       function(v) state.aimbotConfig.aimPart = v end)
+    createInteractiveCard("Wallbang / Прострел стен", tab, "wallbang")
+
+    createSectionTitle(tab, "БОЙ")
+    createInteractiveCard("Тим Чек (Team Check)", tab, "teamCheck")
+    createSimpleButton("Диагностика Тим Чека", tab, debugTeamCheck)
+    createInteractiveCard("Триггербот", tab, "rivalsTriggerbot")
+    createSlider("Задержка триггера", tab, 0, 0.2, 0.01,
+        function() return state.triggerDelay end,
+        function(v) state.triggerDelay = v end,
+        "%.2fs")
+    createInteractiveCard("Чек Катаны (Trigger)", tab, "triggerKatanaCheck")
+    createInteractiveCard("Без Отдачи (No Recoil)", tab, "rivalsNoRecoil")
+    createInteractiveCard("Третье Лицо (Camera)", tab, "rivalsThirdPerson", function(val)
+        if not val then
+            camera.CameraType = Enum.CameraType.Custom
+            camera.CameraSubject = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+        end
+    end)
+    createInteractiveCard("Размер Хитбокса", tab, "rivalsHitboxActive", function(val)
+        if not val then
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= player and p.Character then
+                    local head = p.Character:FindFirstChild("Head")
+                    if head and head:IsA("BasePart") then
+                        head.Size = Vector3.new(1.2, 1.2, 1.2)
+                        head.Transparency = 0
+                        head.CanCollide = true
+                    end
+                end
+            end
+        end
+    end)
+    createSlider("Размер хитбокса", tab, 2, 25, 1,
+        function() return config.rivalsHitboxSize end,
+        function(v) config.rivalsHitboxSize = v end,
+        "%d studs")
+end
+
+-- ==========================================
+-- SKELETON ESP
+-- ==========================================
+local SKELETON_BONES = {
+    R15 = {
+        {"Head", "UpperTorso"}, {"UpperTorso", "LowerTorso"},
+        {"UpperTorso", "LeftUpperArm"}, {"LeftUpperArm", "LeftLowerArm"}, {"LeftLowerArm", "LeftHand"},
+        {"UpperTorso", "RightUpperArm"}, {"RightUpperArm", "RightLowerArm"}, {"RightLowerArm", "RightHand"},
+        {"LowerTorso", "LeftUpperLeg"}, {"LeftUpperLeg", "LeftLowerLeg"}, {"LeftLowerLeg", "LeftFoot"},
+        {"LowerTorso", "RightUpperLeg"}, {"RightUpperLeg", "RightLowerLeg"}, {"RightLowerLeg", "RightFoot"},
+    },
+    R6 = {
+        {"Head", "Torso"}, {"Torso", "Left Arm"}, {"Torso", "Right Arm"},
+        {"Torso", "Left Leg"}, {"Torso", "Right Leg"},
+    },
+}
+local SKELETON_MAX_BONES = 14
+local SKELETON_STEP_NAME = "XenoSkeletonESP"
+local SKELETON_HEAD_MAX_STUDS = 1.3
+
+local skeletonGui = Instance.new("ScreenGui")
+skeletonGui.Name = "XenoSkeletonGui"
+skeletonGui.ResetOnSpawn = false
+skeletonGui.IgnoreGuiInset = true
+skeletonGui.DisplayOrder = 9000
+skeletonGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+if syn and syn.protect_gui then
+    pcall(function() syn.protect_gui(skeletonGui) end)
+elseif protectgui then
+    pcall(function() protectgui(skeletonGui) end)
+end
+
+skeletonGui.Parent = targetParent
+ui.skeletonGui = skeletonGui
+
+local skeletons = {}
+
+local function createSkeleton(p)
+    local lines = {}
+    for i = 1, SKELETON_MAX_BONES do
+        local f = Instance.new("Frame")
+        f.Name = "Bone" .. i
+        f.AnchorPoint = Vector2.new(0.5, 0.5)
+        f.BorderSizePixel = 0
+        f.Visible = false
+        f.Parent = skeletonGui
+
+        local outline = Instance.new("UIStroke", f)
+        outline.Color = Color3.fromRGB(0, 0, 0)
+        outline.Transparency = 0.5
+        outline.Thickness = 1
+
+        lines[i] = f
+    end
+
+    local head = Instance.new("Frame")
+    head.Name = "SkeletonHead"
+    head.AnchorPoint = Vector2.new(0.5, 0.5)
+    head.BackgroundTransparency = 1
+    head.BorderSizePixel = 0
+    head.Visible = false
+    head.Parent = skeletonGui
+    Instance.new("UICorner", head).CornerRadius = UDim.new(1, 0)
+    local headStroke = Instance.new("UIStroke", head)
+    headStroke.Thickness = 1.5
+
+    lines.head = head
+    lines.headStroke = headStroke
+
+    skeletons[p] = lines
+    return lines
+end
+
+local function hideSkeleton(lines)
+    for _, f in ipairs(lines) do f.Visible = false end
+    if lines.head then lines.head.Visible = false end
+end
+
+local function clearSkeletons()
+    for _, lines in pairs(skeletons) do hideSkeleton(lines) end
+end
+
+local function destroySkeleton(p)
+    local lines = skeletons[p]
+    if lines then
+        for _, f in ipairs(lines) do f:Destroy() end
+        if lines.head then lines.head:Destroy() end
+        skeletons[p] = nil
+    end
+end
+
+Players.PlayerRemoving:Connect(destroySkeleton)
+
+local function drawSkeleton(lines, char, cam, theme, thickness)
+    local bones = char:FindFirstChild("UpperTorso") and SKELETON_BONES.R15 or SKELETON_BONES.R6
+    local headPart = char:FindFirstChild("Head")
+    local headShown = false
+    local hx, hy, hr = 0, 0, 0
+
+    if headPart and headPart:IsA("BasePart") then
+        local c = cam:WorldToViewportPoint(headPart.Position)
+        if c.Z > 0 then
+            local studs = math.min(headPart.Size.Y, SKELETON_HEAD_MAX_STUDS) * 0.5
+            local e = cam:WorldToViewportPoint(headPart.Position + cam.CFrame.UpVector * studs)
+            local ex, ey = e.X - c.X, e.Y - c.Y
+            hx, hy = c.X, c.Y
+            hr = math.max(math.sqrt(ex * ex + ey * ey), 2)
+
+            local circle = lines.head
+            circle.Position = UDim2.fromOffset(hx, hy)
+            circle.Size = UDim2.fromOffset(hr * 2, hr * 2)
+            lines.headStroke.Color = theme.Accent
+            lines.headStroke.Thickness = thickness
+            circle.Visible = true
+            headShown = true
+        end
+    end
+    if not headShown then lines.head.Visible = false end
+
+    for i = 1, SKELETON_MAX_BONES do
+        local line = lines[i]
+        local bone = bones[i]
+        local shown = false
+
+        if bone then
+            local a = char:FindFirstChild(bone[1])
+            local b = char:FindFirstChild(bone[2])
+            if a and b and a:IsA("BasePart") and b:IsA("BasePart") then
+                local va = cam:WorldToViewportPoint(a.Position)
+                local vb = cam:WorldToViewportPoint(b.Position)
+                if va.Z > 0 and vb.Z > 0 then
+                    local ax, ay, bx, by = va.X, va.Y, vb.X, vb.Y
+                    local draw = true
+
+                    if headShown and bone[1] == "Head" then
+                        local ddx, ddy = bx - hx, by - hy
+                        local dd = math.sqrt(ddx * ddx + ddy * ddy)
+                        if dd > hr + 1 then
+                            ax, ay = hx + ddx / dd * hr, hy + ddy / dd * hr
+                        else
+                            draw = false
+                        end
+                    end
+
+                    if draw then
+                        local dx, dy = bx - ax, by - ay
+                        local len = math.sqrt(dx * dx + dy * dy)
+                        if len < 4000 then
+                            line.Position = UDim2.fromOffset((ax + bx) / 2, (ay + by) / 2)
+                            line.Size = UDim2.fromOffset(len, thickness)
+                            line.Rotation = math.deg(math.atan2(dy, dx))
+                            line.BackgroundColor3 = theme.Accent
+                            shown = true
+                        end
+                    end
+                end
+            end
+        end
+
+        line.Visible = shown
+    end
+end
+
+local function updateSkeletons()
+    if not skeletonGui.Parent then
+        pcall(function() RunService:UnbindFromRenderStep(SKELETON_STEP_NAME) end)
+        return
+    end
+    if not state.rivalsSkeletonEsp then return end
+
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+
+    local theme = themes[state.currentThemeIndex]
+    local thickness = state.espConfig.skeletonThickness or 1.5
+
+    for _, p in ipairs(Players:GetPlayers()) do
+        local lines = skeletons[p]
+        local char = p.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+
+        if char and hum and hum.Health > 0 and isEnemy(p) then
+            lines = lines or createSkeleton(p)
+            local ok = pcall(drawSkeleton, lines, char, cam, theme, thickness)
+            if not ok then hideSkeleton(lines) end
+        elseif lines then
+            hideSkeleton(lines)
+        end
+    end
+end
+
+pcall(function() RunService:UnbindFromRenderStep(SKELETON_STEP_NAME) end)
+RunService:BindToRenderStep(SKELETON_STEP_NAME, Enum.RenderPriority.Last.Value, updateSkeletons)
+
+local clearVisualEsp
+
+-- ==========================================
+-- RIVALS: ВИЗУАЛЫ & ESP
+-- ==========================================
+do
+    local tab = ui.tabs.RivalsEsp
+
+    createSectionTitle(tab, "ESP")
+    createInteractiveCard("Главный ESP", tab, "rivalsEspActive", function(val)
+        if not val and clearVisualEsp then clearVisualEsp() end
+    end)
+    createSlider("Размер текста ESP", tab, 0.4, 1.3, 0.1,
+        function() return state.espConfig.espScale end,
+        function(v) state.espConfig.espScale = v end,
+        "%.1fx")
+
+    createSectionTitle(tab, "СКЕЛЕТОН")
+    createInteractiveCard("Скелетон ESP", tab, "rivalsSkeletonEsp", function(val)
+        if not val then clearSkeletons() end
+    end)
+    createSlider("Толщина скелета", tab, 1, 4, 0.5,
+        function() return state.espConfig.skeletonThickness end,
+        function(v) state.espConfig.skeletonThickness = v end,
+        "%.1fpx")
+
+    createSectionTitle(tab, "ЧТО ПОКАЗЫВАТЬ")
+    createOptionCheckbox("Рамка (Box)", tab, state.espConfig, "showBox")
+    createOptionCheckbox("Заливка рамки", tab, state.espConfig, "showFill")
+    createOptionCheckbox("Ник сверху", tab, state.espConfig, "showNames")
+    createOptionCheckbox("Настоящий ник (не DisplayName)", tab, state.espConfig, "useRealName")
+    createOptionCheckbox("Полоса здоровья (слева)", tab, state.espConfig, "showHealthBar")
+    createOptionCheckbox("Оружие", tab, state.espConfig, "showWeapon")
+    createOptionCheckbox("Дистанция", tab, state.espConfig, "showDistance")
+    createOptionCheckbox("Подсветка (Highlight)", tab, state.espConfig, "showHighlight")
+    createOptionCheckbox("Рамка цветом темы", tab, state.espConfig, "boxThemeColor")
+end
+
+-- ==========================================
+-- НАСТРОЙКИ
+-- ==========================================
+do
+    local tab = ui.tabs.Settings
+
+    createSectionTitle(tab, "ПЕРЕДВИЖЕНИЕ")
+    createSlider("Скорость спидхака", tab, 20, 250, 10,
+        function() return state.walkSpeedVal end,
+        function(v)
+            state.walkSpeedVal = v
+            if state.speedhackActive then
+                local _, _, hum = getCharacterElements()
+                if hum then hum.WalkSpeed = v end
+            end
+        end, "%d spd")
+    createSlider("Сила прыжка", tab, 50, 300, 10,
+        function() return state.jumpPowerVal end,
+        function(v)
+            state.jumpPowerVal = v
+            if state.highJump then
+                local _, _, hum = getCharacterElements()
+                if hum then
+                    hum.UseJumpPower = true
+                    hum.JumpPower = v
+                end
+            end
+        end, "%d jp")
+    createSlider("Скорость полета", tab, 25, 250, 15,
+        function() return state.flySpeed end,
+        function(v) state.flySpeed = v end,
+        "%d")
+
+    createSectionTitle(tab, "ИНТЕРФЕЙС")
+    local themeOptions = {}
+    for i, th in ipairs(themes) do
+        table.insert(themeOptions, {label = th.Name, value = i})
+    end
+    createDropdown("Тема интерфейса", tab, themeOptions,
+        function() return state.currentThemeIndex end,
+        function(v)
+            state.currentThemeIndex = v
+            applyTheme()
+            notify("Тема: " .. themes[v].Name, nil, 2, "ui_theme")
+        end)
+end
+
+-- ==========================================
+-- DOORS
+-- ==========================================
+createInteractiveCard("Полный Свет (Fullbright)", ui.tabs.Doors, "doorsFullbright", function(val)
+    Lighting.Brightness = val and 2 or 1
+    Lighting.ClockTime = val and 14 or 12
+    Lighting.GlobalShadows = not val
+    Lighting.Ambient = val and Color3.fromRGB(150, 150, 150) or Color3.fromRGB(0, 0, 0)
+end)
+
+createInteractiveCard("ESP Ключей и Дверей", ui.tabs.Doors, "doorsEspItems", function(val)
+    if not val then
+        for _, hl in pairs(active.doorsItemHighlights) do hl:Destroy() end
+        active.doorsItemHighlights = {}
+    end
+end)
+
+createInteractiveCard("ESP Монстров (Rush)", ui.tabs.Doors, "doorsEspMonsters", function(val)
+    if not val then
+        for _, hl in pairs(active.doorsMonsterHighlights) do hl:Destroy() end
+        active.doorsMonsterHighlights = {}
+    end
+end)
+
+createInteractiveCard("Обход Seek (Без Урона)", ui.tabs.Doors, "doorsBypassSeek", function()
+    task.spawn(function()
+        while state.doorsBypassSeek do
+            for _, obj in ipairs(Workspace:GetDescendants()) do
+                if obj:IsA("BasePart") and (obj.Name:find("Seek_Arm") or obj.Name:find("Chandelier") or obj.Name:find("Seek_Hands")) then
+                    obj.CanTouch = false
+                end
+            end
+            task.wait(0.5)
+        end
+    end)
+end)
+
+createInteractiveCard("Скорость (Doors Boost)", ui.tabs.Doors, "doorsSpeedBoost", function(val)
+    local _, _, hum = getCharacterElements()
+    if hum then hum.WalkSpeed = val and 21 or 16 end
+end)
+
+createInteractiveCard("Быстрый Ввод Промптов", ui.tabs.Doors, "doorsInstantInteract", function(val)
+    if val then
+        connections.doorsPrompts = ProximityPromptService.PromptButtonHoldBegan:Connect(function(prompt)
+            prompt.HoldDuration = 0
+        end)
+    else
+        cleanupConnection("doorsPrompts")
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(1)
+        if state.doorsEspItems then
+            for _, obj in ipairs(Workspace:GetDescendants()) do
+                if obj:IsA("Model") and not active.doorsItemHighlights[obj] then
+                    local name = obj.Name:lower()
+                    if name:find("key") or name:find("lever") or name:find("door") or name:find("breaker") or name:find("fuse") or name:find("book") then
+                        local hl = Instance.new("Highlight")
+                        hl.FillColor = Color3.fromRGB(0, 255, 120)
+                        hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+                        hl.FillTransparency = 0.5
+                        hl.Parent = obj
+                        active.doorsItemHighlights[obj] = hl
+                    end
+                end
+            end
+        end
+
+        if state.doorsEspMonsters then
+            for _, obj in ipairs(Workspace:GetDescendants()) do
+                if (obj.Name:find("RushMoving") or obj.Name:find("AmbushMoving") or obj.Name:find("Figure") or obj.Name:find("Seek_Moving")) and not active.doorsMonsterHighlights[obj] then
+                    local hl = Instance.new("Highlight")
+                    hl.FillColor = Color3.fromRGB(255, 30, 30)
+                    hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+                    hl.FillTransparency = 0.2
+                    hl.Parent = obj
+                    active.doorsMonsterHighlights[obj] = hl
+                end
+            end
+        end
+    end
+end)
+
+-- ==========================================
+-- JAILBREAK
+-- ==========================================
+createInteractiveCard("Анти-Регдолл", ui.tabs.Jailbreak, "antiRagdoll", function(val)
+    local _, _, hum = getCharacterElements()
+    if hum then
+        hum:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, not val)
+        hum:SetStateEnabled(Enum.HumanoidStateType.FallingDown, not val)
+    end
+end)
+
+createInteractiveCard("Полет на Машине", ui.tabs.Jailbreak, "vehicleFlying", function(val)
+    local _, _, hum = getCharacterElements()
+    if not val then
+        if active.vehicleBV then active.vehicleBV:Destroy() active.vehicleBV = nil end
+        if active.vehicleBG then active.vehicleBG:Destroy() active.vehicleBG = nil end
+    elseif hum and hum.SeatPart then
+        local carPart = hum.SeatPart
+        active.vehicleBV = Instance.new("BodyVelocity", carPart)
+        active.vehicleBV.MaxForce = Vector3.new(1e6, 1e6, 1e6)
+        active.vehicleBG = Instance.new("BodyGyro", carPart)
+        active.vehicleBG.MaxTorque = Vector3.new(1e6, 1e6, 1e6)
+    end
+end)
+
+createInteractiveCard("Спидхак Авто", ui.tabs.Jailbreak, "carSpeedActive")
+
+-- ==========================================
+-- 99 NIGHTS
+-- ==========================================
+createInteractiveCard("Авто-Рубка Деревьев", ui.tabs.Forest, "autoChop")
+createInteractiveCard("Авто-Сбор Ресурсов", ui.tabs.Forest, "autoCollect")
+createInteractiveCard("Киллаура (Мобы)", ui.tabs.Forest, "killAura99")
+createInteractiveCard("Авто-Еда (Low HP)", ui.tabs.Forest, "autoEat")
+
+task.spawn(function()
+    while true do
+        task.wait(0.3)
+        local char, hrp, hum = getCharacterElements()
+        if not hrp or not hum then continue end
+
+        if state.autoChop then
+            for _, obj in ipairs(Workspace:GetChildren()) do
+                if obj.Name:find("Tree") or obj.Name:find("Log") then
+                    local trunk = obj:FindFirstChild("Trunk") or obj:FindFirstChildWhichIsA("BasePart")
+                    if trunk and (trunk.Position - hrp.Position).Magnitude < 22 then
+                        local tool = char:FindFirstChildOfClass("Tool")
+                        if tool then tool:Activate() end
+                        break
+                    end
+                end
+            end
+        end
+
+        if state.autoCollect then
+            for _, item in ipairs(Workspace:GetChildren()) do
+                if item:IsA("BasePart") or item:IsA("Model") then
+                    local iName = item.Name:lower()
+                    if iName:find("stick") or iName:find("wood") or iName:find("berry") or iName:find("meat") or iName:find("stone") then
+                        local part = item:IsA("BasePart") and item or item:FindFirstChildWhichIsA("BasePart")
+                        if part and (part.Position - hrp.Position).Magnitude < 25 then
+                            firetouchinterest(hrp, part, 0)
+                            task.wait(0.01)
+                            firetouchinterest(hrp, part, 1)
+                        end
+                    end
+                end
+            end
+        end
+
+        if state.killAura99 then
+            for _, mob in ipairs(Workspace:GetChildren()) do
+                if mob:FindFirstChild("Humanoid") and mob:FindFirstChild("HumanoidRootPart") and mob ~= char then
+                    local mHrp = mob.HumanoidRootPart
+                    if (mHrp.Position - hrp.Position).Magnitude < 18 then
+                        local tool = char:FindFirstChildOfClass("Tool")
+                        if tool then tool:Activate() end
+                        break
+                    end
+                end
+            end
+        end
+
+        if state.autoEat and hum.Health < hum.MaxHealth * 0.7 then
+            local bp = player:FindFirstChild("Backpack")
+            if bp then
+                for _, t in ipairs(bp:GetChildren()) do
+                    local tName = t.Name:lower()
+                    if tName:find("apple") or tName:find("berry") or tName:find("meat") or tName:find("cooked") then
+                        t.Parent = char
+                        task.wait(0.1)
+                        t:Activate()
+                        break
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- ==========================================
+-- GARDEN 2
+-- ==========================================
+createInteractiveCard("Авто-Сбор Урожая", ui.tabs.Garden, "gag2AutoHarvest")
+createInteractiveCard("Авто-Посадка Семян", ui.tabs.Garden, "gag2AutoPlant")
+createInteractiveCard("Авто-Продажа", ui.tabs.Garden, "gag2AutoSell")
+
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+        local _, hrp = getCharacterElements()
+        if not hrp then continue end
+
+        if state.gag2AutoHarvest or state.gag2AutoSell then
+            for _, obj in ipairs(Workspace:GetDescendants()) do
+                if obj:IsA("ProximityPrompt") then
+                    local pName = obj.ActionText:lower()
+                    if state.gag2AutoHarvest and (pName:find("harvest") or pName:find("собрать")) then
+                        if (obj.Parent.Position - hrp.Position).Magnitude < 20 then fireproximityprompt(obj) end
+                    elseif state.gag2AutoSell and (pName:find("sell") or pName:find("продать")) then
+                        if (obj.Parent.Position - hrp.Position).Magnitude < 20 then fireproximityprompt(obj) end
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- ==========================================
+-- KEYBOARD ESCAPE
+-- ==========================================
+createInteractiveCard("Режим Бога (Godmode)", ui.tabs.Keyboard, "keyGodModeActive", function()
+    task.spawn(function()
+        while state.keyGodModeActive do
+            for _, part in ipairs(Workspace:GetDescendants()) do
+                if part:IsA("BasePart") then
+                    local pName = part.Name:lower()
+                    if pName:find("kill") or pName:find("lava") or pName:find("acid") or pName:find("spike") or pName:find("death") then
+                        part.CanTouch = false
+                    end
+                end
+            end
+            task.wait(1)
+        end
+    end)
+end)
+
+createInteractiveCard("Авто-Победа (Win TP)", ui.tabs.Keyboard, "keyAutoWinActive", function(val)
+    if val then
+        local _, hrp = getCharacterElements()
+        local found = false
+        if hrp then
+            for _, obj in ipairs(Workspace:GetDescendants()) do
+                if obj:IsA("BasePart") and (obj.Name:find("Win") or obj.Name:find("Goal") or obj.Name:find("Finish")) then
+                    hrp.CFrame = obj.CFrame + Vector3.new(0, 3, 0)
+                    found = true
+                    break
+                end
+            end
+        end
+        toggleFeature("keyAutoWinActive", false, true)
+        notify(found and "Телепорт к финишу" or "Финиш не найден",
+            found and nil or "error", 2.5, "keyAutoWinActive")
+    end
+end)
+
+createInteractiveCard("Авто-Сбор Сладостей", ui.tabs.Keyboard, "keyAutoCollectSweets", function()
+    task.spawn(function()
+        while state.keyAutoCollectSweets do
+            local _, hrp = getCharacterElements()
+            if hrp then
+                for _, obj in ipairs(Workspace:GetDescendants()) do
+                    if obj:IsA("BasePart") and (obj.Name:find("Candy") or obj.Name:find("Sweet") or obj.Name:find("Coin")) then
+                        firetouchinterest(hrp, obj, 0)
+                        task.wait(0.02)
+                        firetouchinterest(hrp, obj, 1)
+                    end
+                end
+            end
+            task.wait(0.5)
+        end
+    end)
+end)
+
+-- ==========================================
+-- КОНФИГ
+-- ==========================================
+do
+    local configTab = ui.tabs.Config
+
+    local controlCard = newRow(configTab, 95)
+
+    local nameBox = Instance.new("TextBox")
+    nameBox.Size = UDim2.new(1, -16, 0, 26)
+    nameBox.Position = UDim2.new(0, 8, 0, 8)
+    nameBox.PlaceholderText = "Введите имя конфига..."
+    nameBox.Text = selectedConfig
+    nameBox.Font = Enum.Font.GothamMedium
+    nameBox.TextSize = 10
+    nameBox.ClearTextOnFocus = false
+    nameBox.Parent = controlCard
+    Instance.new("UICorner", nameBox).CornerRadius = UDim.new(0, 6)
+    bindTheme(function(t, i)
+        paint(nameBox, {BackgroundColor3 = t.Bg, TextColor3 = t.Text}, i)
+    end)
+
+    local btnContainer = Instance.new("Frame")
+    btnContainer.Size = UDim2.new(1, -16, 0, 24)
+    btnContainer.Position = UDim2.new(0, 8, 0, 38)
+    btnContainer.BackgroundTransparency = 1
+    btnContainer.Parent = controlCard
+
+    local btnGrid = Instance.new("UIGridLayout")
+    btnGrid.CellSize = UDim2.new(0.182, 0, 1, 0)
+    btnGrid.CellPadding = UDim2.new(0.022, 0, 0, 0)
+    btnGrid.Parent = btnContainer
+
+    local function createActionBtn(text, color, onClick)
+        local btn = Instance.new("TextButton")
+        btn.Name = "ActionBtn"
+        btn.BackgroundColor3 = color or themes[state.currentThemeIndex].Accent
+        btn.Text = text
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 8
+        btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        btn.Parent = btnContainer
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
+        btn.Activated:Connect(function() onClick(btn) end)
+        return btn
+    end
+
+    local statusLabel = Instance.new("TextLabel")
+    statusLabel.Size = UDim2.new(1, -16, 0, 18)
+    statusLabel.Position = UDim2.new(0, 8, 0, 68)
+    statusLabel.BackgroundTransparency = 1
+    statusLabel.Font = Enum.Font.GothamMedium
+    statusLabel.TextSize = 9
+    statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+    statusLabel.Text = "Выбран конфиг: " .. selectedConfig
+    statusLabel.Parent = controlCard
+    bindTheme(function(t, i) paint(statusLabel, {TextColor3 = t.SubText}, i) end)
+
+    local listCard = newRow(configTab, 165)
+
+    local listTitle = Instance.new("TextLabel")
+    listTitle.Size = UDim2.new(1, -16, 0, 20)
+    listTitle.Position = UDim2.new(0, 8, 0, 4)
+    listTitle.Text = "СПИСОК СОХРАНЕННЫХ КОНФИГОВ:"
+    listTitle.Font = Enum.Font.GothamBold
+    listTitle.TextSize = 9
+    listTitle.TextXAlignment = Enum.TextXAlignment.Left
+    listTitle.BackgroundTransparency = 1
+    listTitle.Parent = listCard
+    bindTheme(function(t, i) paint(listTitle, {TextColor3 = t.SubText}, i) end)
+
+    local scrollList = Instance.new("ScrollingFrame")
+    scrollList.Size = UDim2.new(1, -16, 1, -30)
+    scrollList.Position = UDim2.new(0, 8, 0, 26)
+    scrollList.BackgroundTransparency = 1
+    scrollList.BorderSizePixel = 0
+    scrollList.ScrollBarThickness = 2
+    scrollList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scrollList.CanvasSize = UDim2.new(0, 0, 0, 0)
+    scrollList.Parent = listCard
+
+    local itemLayout = Instance.new("UIListLayout")
+    itemLayout.Padding = UDim.new(0, 4)
+    itemLayout.Parent = scrollList
+
+    local function refreshConfigUI()
+        for _, obj in ipairs(scrollList:GetChildren()) do
+            if obj:IsA("TextButton") then obj:Destroy() end
+        end
+        ui.configItems = {}
+
+        local files = listConfigFiles()
+        for _, cfgName in ipairs(files) do
+            local itemBtn = Instance.new("TextButton")
+            itemBtn.Size = UDim2.new(1, -4, 0, 24)
+            itemBtn.BackgroundColor3 = (cfgName == selectedConfig) and themes[state.currentThemeIndex].Accent or Color3.fromRGB(22, 22, 28)
+            itemBtn.Text = "  📄 " .. cfgName
+            itemBtn.Font = Enum.Font.GothamMedium
+            itemBtn.TextSize = 9
+            itemBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+            itemBtn.TextXAlignment = Enum.TextXAlignment.Left
+            itemBtn.Parent = scrollList
+            Instance.new("UICorner", itemBtn).CornerRadius = UDim.new(0, 5)
+
+            itemBtn.Activated:Connect(function()
+                selectedConfig = cfgName
+                nameBox.Text = cfgName
+                statusLabel.Text = "Выбран конфиг: " .. selectedConfig
+                for _, b in pairs(ui.configItems) do b.BackgroundColor3 = Color3.fromRGB(22, 22, 28) end
+                itemBtn.BackgroundColor3 = themes[state.currentThemeIndex].Accent
+            end)
+            table.insert(ui.configItems, itemBtn)
+        end
+    end
+
+    createActionBtn("➕ Создать", Color3.fromRGB(120, 60, 220), function()
+        local target = nameBox.Text
+        if not target or target:gsub("%s+", "") == "" then
+            statusLabel.Text = "Введите имя!"
+            notify("Введите имя конфига", "warn", 2.5, "ui_config")
+            return
+        end
+        local ok, msg = createConfig(target)
+        if ok then
+            selectedConfig = sanitizeName(target)
+            statusLabel.Text = "✓ Создан: " .. selectedConfig
+            notify("Конфиг «" .. selectedConfig .. "» создан", nil, 3, "ui_config")
+            refreshConfigUI()
+        else
+            statusLabel.Text = "Ошибка: " .. tostring(msg)
+            notify("Ошибка: " .. tostring(msg or "не удалось создать"), "error", 3, "ui_config")
+        end
+    end)
+
+    createActionBtn("💾 Сохранить", Color3.fromRGB(45, 115, 220), function()
+        local target = nameBox.Text
+        local ok = saveConfig(target)
+        selectedConfig = sanitizeName(target)
+        statusLabel.Text = ok and ("✓ Сохранено: " .. selectedConfig) or "Ошибка сохранения"
+        if ok then
+            notify("Конфиг «" .. selectedConfig .. "» сохранён", nil, 3, "ui_config")
+        else
+            notify("Не удалось сохранить конфиг", "error", 3, "ui_config")
+        end
+        refreshConfigUI()
+    end)
+
+    createActionBtn("📂 Загрузить", Color3.fromRGB(45, 160, 95), function()
+        local target = nameBox.Text
+        local ok, err = loadConfig(target)
+        if ok then
+            selectedConfig = sanitizeName(target)
+            statusLabel.Text = "✓ Загружен: " .. selectedConfig
+            notify("Конфиг «" .. selectedConfig .. "» загружен", nil, 3, "ui_config")
+            refreshConfigUI()
+        else
+            statusLabel.Text = "Ошибка: " .. tostring(err or "не найден")
+            notify("Ошибка: " .. tostring(err or "не найден"), "error", 3, "ui_config")
+        end
+    end)
+
+    createActionBtn("🗑️ Удалить", Color3.fromRGB(200, 60, 60), function()
+        local target = nameBox.Text
+        if deleteConfig(target) then
+            statusLabel.Text = "✓ Удален: " .. target
+            notify("Конфиг «" .. sanitizeName(target) .. "» удалён", nil, 3, "ui_config")
+            selectedConfig = "default"
+            nameBox.Text = "default"
+            refreshConfigUI()
+        else
+            notify("Не удалось удалить конфиг", "error", 3, "ui_config")
+        end
+    end)
+
+    createActionBtn("🔄 Обновить", Color3.fromRGB(70, 70, 90), function()
+        refreshConfigUI()
+        statusLabel.Text = "Список обновлен"
+        notify("Список конфигов обновлён", nil, 2, "ui_config")
+    end)
+
+    refreshConfigUI()
+end
+
+-- ==========================================
+-- ESP & AIMBOT LOGIC
+-- ==========================================
+local ESP_STEP_NAME = "XenoBoxESP"
+local ESP_TOP_STUDS = 2.7
+local ESP_BOTTOM_STUDS = 3.2
+local ESP_ASPECT = 0.55
+local ESP_HP_GAP = 9
+local ESP_HP_WIDTH = 4
+
+local espBoxes = {}
+
+local function destroyEspBox(p)
+    local r = espBoxes[p]
+    if r then
+        if r.holder then r.holder:Destroy() end
+        espBoxes[p] = nil
+    end
+end
+
+Players.PlayerRemoving:Connect(destroyEspBox)
+
+local function makeOutlineFrame(parent, size, name)
+    local f = Instance.new("Frame")
+    f.Name = name
+    f.AnchorPoint = Vector2.new(0.5, 0.5)
+    f.Position = UDim2.new(0.5, 0, 0.5, 0)
+    f.Size = size
+    f.BackgroundTransparency = 1
+    f.BorderSizePixel = 0
+    f.Parent = parent
+
+    local corner = Instance.new("UICorner", f)
+    corner.CornerRadius = UDim.new(0, 5)
+
+    local s = Instance.new("UIStroke", f)
+    s.Color = Color3.fromRGB(0, 0, 0)
+    s.Thickness = 1
+    s.Transparency = 0.25
+    return f, corner
+end
+
+local function makeEspText(parent, name, anchorY)
+    local l = Instance.new("TextLabel")
+    l.Name = name
+    l.AnchorPoint = Vector2.new(0.5, anchorY)
+    l.Size = UDim2.fromOffset(240, 16)
+    l.BackgroundTransparency = 1
+    l.Font = Enum.Font.GothamMedium
+    l.TextSize = 12
+    l.TextColor3 = Color3.fromRGB(255, 255, 255)
+    l.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+    l.TextStrokeTransparency = 0.35
+    l.TextXAlignment = Enum.TextXAlignment.Center
+    l.Text = ""
+    l.Visible = false
+    l.Parent = parent
+    return l
+end
+
+local function createEspBox(p)
+    local holder = Instance.new("Frame")
+    holder.Name = "Esp_" .. p.Name
+    holder.Size = UDim2.new(1, 0, 1, 0)
+    holder.BackgroundTransparency = 1
+    holder.BorderSizePixel = 0
+    holder.Visible = false
+    holder.Parent = skeletonGui
+
+    local box = Instance.new("Frame")
+    box.Name = "Box"
+    box.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    box.BorderSizePixel = 0
+    box.Parent = holder
+    local boxCorner = Instance.new("UICorner", box)
+    boxCorner.CornerRadius = UDim.new(0, 5)
+    local boxStroke = Instance.new("UIStroke", box)
+    boxStroke.Thickness = 1.5
+    boxStroke.Color = Color3.fromRGB(255, 255, 255)
+
+    local fillGrad = Instance.new("UIGradient", box)
+    fillGrad.Rotation = 90
+    fillGrad.Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 0.82),
+        NumberSequenceKeypoint.new(1, 0.96),
+    })
+
+    local _, outerCorner = makeOutlineFrame(box, UDim2.new(1, 3, 1, 3), "Outer")
+    local _, innerCorner = makeOutlineFrame(box, UDim2.new(1, -2, 1, -2), "Inner")
+
+    local hpBg = Instance.new("Frame")
+    hpBg.Name = "HpBg"
+    hpBg.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    hpBg.BackgroundTransparency = 0.3
+    hpBg.BorderSizePixel = 0
+    hpBg.Parent = holder
+    Instance.new("UICorner", hpBg).CornerRadius = UDim.new(1, 0)
+    local hpPad = Instance.new("UIPadding", hpBg)
+    hpPad.PaddingTop = UDim.new(0, 1)
+    hpPad.PaddingBottom = UDim.new(0, 1)
+    hpPad.PaddingLeft = UDim.new(0, 1)
+    hpPad.PaddingRight = UDim.new(0, 1)
+
+    local hpFill = Instance.new("Frame")
+    hpFill.Name = "HpFill"
+    hpFill.AnchorPoint = Vector2.new(0, 1)
+    hpFill.Position = UDim2.new(0, 0, 1, 0)
+    hpFill.Size = UDim2.new(1, 0, 1, 0)
+    hpFill.BorderSizePixel = 0
+    hpFill.Parent = hpBg
+    Instance.new("UICorner", hpFill).CornerRadius = UDim.new(1, 0)
+
+    local nameBg = Instance.new("Frame")
+    nameBg.Name = "NameTag"
+    nameBg.AnchorPoint = Vector2.new(0.5, 1)
+    nameBg.AutomaticSize = Enum.AutomaticSize.X
+    nameBg.Size = UDim2.fromOffset(0, 20)
+    nameBg.BackgroundColor3 = Color3.fromRGB(10, 10, 14)
+    nameBg.BackgroundTransparency = 0.3
+    nameBg.BorderSizePixel = 0
+    nameBg.Visible = false
+    nameBg.Parent = holder
+    Instance.new("UICorner", nameBg).CornerRadius = UDim.new(0, 6)
+    local nameStroke = Instance.new("UIStroke", nameBg)
+    nameStroke.Thickness = 1
+    nameStroke.Transparency = 0.4
+    local namePad = Instance.new("UIPadding", nameBg)
+    namePad.PaddingLeft = UDim.new(0, 8)
+    namePad.PaddingRight = UDim.new(0, 8)
+
+    local nameLbl = Instance.new("TextLabel")
+    nameLbl.Name = "Name"
+    nameLbl.AutomaticSize = Enum.AutomaticSize.X
+    nameLbl.Size = UDim2.new(0, 0, 1, 0)
+    nameLbl.BackgroundTransparency = 1
+    nameLbl.Font = Enum.Font.GothamBold
+    nameLbl.TextSize = 12
+    nameLbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+    nameLbl.Text = ""
+    nameLbl.Parent = nameBg
+
+    local infoLbl = makeEspText(holder, "Info", 0)
+    infoLbl.TextColor3 = Color3.fromRGB(215, 215, 215)
+
+    return {
+        holder = holder, box = box, boxStroke = boxStroke,
+        boxCorner = boxCorner, outerCorner = outerCorner, innerCorner = innerCorner,
+        hpBg = hpBg, hpFill = hpFill,
+        nameBg = nameBg, name = nameLbl, nameStroke = nameStroke,
+        info = infoLbl
+    }
+end
+
+local function updatePlayerEsp(p, cam, theme, cfg)
+    local char = p.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local r = espBoxes[p]
+
+    if not (hum and hrp and hum.Health > 0 and isEnemy(p)) then
+        if char then
+            local hl = char:FindFirstChild("XenoESP")
+            if hl then hl:Destroy() end
+        end
+        if r then r.holder.Visible = false end
+        return
+    end
+
+    local highlight = char:FindFirstChild("XenoESP")
+    if cfg.showHighlight then
+        if not highlight then
+            highlight = Instance.new("Highlight")
+            highlight.Name = "XenoESP"
+            highlight.FillTransparency = 0.6
+            highlight.Parent = char
+        end
+        highlight.FillColor = theme.Accent
+        highlight.OutlineColor = theme.AccentLight
+    elseif highlight then
+        highlight:Destroy()
+    end
+
+    local pos = hrp.Position
+    local top = cam:WorldToViewportPoint(pos + Vector3.new(0, ESP_TOP_STUDS, 0))
+    local bottom = cam:WorldToViewportPoint(pos - Vector3.new(0, ESP_BOTTOM_STUDS, 0))
+
+    local height = math.abs(bottom.Y - top.Y)
+    local width = height * ESP_ASPECT
+    local cx = (top.X + bottom.X) * 0.5
+    local left = cx - width * 0.5
+    local topY = math.min(top.Y, bottom.Y)
+    local vp = cam.ViewportSize
+
+    if top.Z <= 0 or bottom.Z <= 0 or height < 6
+        or left > vp.X or left + width < 0 or topY > vp.Y or topY + height < 0 then
+        if r then r.holder.Visible = false end
+        return
+    end
+
+    if not r then
+        r = createEspBox(p)
+        espBoxes[p] = r
+    end
+    r.holder.Visible = true
+
+    cx = math.floor(cx + 0.5)
+    left = math.floor(left + 0.5)
+    topY = math.floor(topY + 0.5)
+    width = math.floor(width + 0.5)
+    height = math.floor(height + 0.5)
+
+    local boxColor = cfg.boxThemeColor and theme.Accent or Color3.fromRGB(255, 255, 255)
+    r.box.Visible = cfg.showBox
+    if cfg.showBox then
+        local radius = math.clamp(math.floor(width * 0.1 + 0.5), 3, 7)
+        r.box.Position = UDim2.fromOffset(left, topY)
+        r.box.Size = UDim2.fromOffset(width, height)
+        r.box.BackgroundColor3 = boxColor
+        r.box.BackgroundTransparency = cfg.showFill and 0 or 1
+        r.boxStroke.Color = boxColor
+        r.boxCorner.CornerRadius = UDim.new(0, radius)
+        r.outerCorner.CornerRadius = UDim.new(0, radius + 2)
+        r.innerCorner.CornerRadius = UDim.new(0, math.max(radius - 1, 0))
+    end
+
+    local ratio = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+    r.hpBg.Visible = cfg.showHealthBar
+    if cfg.showHealthBar then
+        r.hpBg.Position = UDim2.fromOffset(left - ESP_HP_GAP, topY)
+        r.hpBg.Size = UDim2.fromOffset(ESP_HP_WIDTH, height)
+        r.hpFill.Size = UDim2.new(1, 0, ratio, 0)
+        r.hpFill.BackgroundColor3 = Color3.fromHSV(ratio * 0.33, 0.85, 1)
+    end
+
+    local textSize = math.clamp(math.floor(17 * cfg.espScale + 0.5), 8, 22)
+
+    r.nameBg.Visible = cfg.showNames
+    if cfg.showNames then
+        r.nameBg.Size = UDim2.fromOffset(0, textSize + 8)
+        r.nameBg.Position = UDim2.fromOffset(cx, topY - 6)
+        r.nameStroke.Color = boxColor
+        r.name.TextSize = textSize
+        r.name.Text = cfg.useRealName and p.Name or p.DisplayName
+    end
+
+    local info = ""
+    if cfg.showWeapon then
+        local tool = char:FindFirstChildOfClass("Tool")
+        info = tool and tool.Name or "Кулаки"
+    end
+    if cfg.showDistance then
+        local dist = math.floor((pos - cam.CFrame.Position).Magnitude)
+        info = (info ~= "" and (info .. "  •  ") or "") .. string.format("%dm", dist)
+    end
+    r.info.Visible = info ~= ""
+    if info ~= "" then
+        r.info.TextSize = math.max(textSize - 2, 8)
+        r.info.Size = UDim2.fromOffset(240, textSize + 2)
+        r.info.Position = UDim2.fromOffset(cx, topY + height + 6)
+        r.info.Text = info
+    end
+end
+
+local function updateESP()
+    if not skeletonGui.Parent then
+        pcall(function() RunService:UnbindFromRenderStep(ESP_STEP_NAME) end)
+        return
+    end
+    if not state.rivalsEspActive then return end
+
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+
+    local theme = themes[state.currentThemeIndex]
+    local cfg = state.espConfig
+
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player then
+            pcall(updatePlayerEsp, p, cam, theme, cfg)
+        end
+    end
+end
+
+clearVisualEsp = function()
+    for p in pairs(espBoxes) do destroyEspBox(p) end
+    for _, pl in ipairs(Players:GetPlayers()) do
+        local c = pl.Character
+        if c then
+            local hl = c:FindFirstChild("XenoESP")
+            if hl then hl:Destroy() end
+            local h = c:FindFirstChild("Head")
+            local old = h and h:FindFirstChild("XenoVisualESP")
+            if old then old:Destroy() end
+        end
+    end
+end
+
+clearVisualEsp()
+
+pcall(function() RunService:UnbindFromRenderStep(ESP_STEP_NAME) end)
+RunService:BindToRenderStep(ESP_STEP_NAME, Enum.RenderPriority.Last.Value, updateESP)
+
+local function isAimbotKeyHeld()
+    local bind = keybinds["rivalsAimbot"]
+    if not bind then return true end
+    return heldBinds["rivalsAimbot"] == true
+end
+
+local function runAimbot()
+    if not state.rivalsAimbot then return end
+    if not isAimbotKeyHeld() then return end
+
+    local target = nil
+    local shortestDist = state.aimbotConfig.fov
+    local center = Vector2.new(camera.ViewportSize.X / 2, camera.ViewportSize.Y / 2)
+
+    for _, p in ipairs(Players:GetPlayers()) do
+        if isEnemy(p) and p.Character then
+            local part = p.Character:FindFirstChild(state.aimbotConfig.aimPart) or p.Character:FindFirstChild("Head")
+            local hum = p.Character:FindFirstChildOfClass("Humanoid")
+            if part and hum and hum.Health > 0 then
+                local sPos, onScreen = camera:WorldToViewportPoint(part.Position)
+                if onScreen then
+                    local d = (Vector2.new(sPos.X, sPos.Y) - center).Magnitude
+                    if d < shortestDist then
+                        shortestDist = d
+                        target = part
+                    end
+                end
+            end
+        end
+    end
+
+    if target then
+        local char, hrp = getCharacterElements()
+        if hrp then
+            local lookAtPos = Vector3.new(target.Position.X, hrp.Position.Y, target.Position.Z)
+            hrp.CFrame = CFrame.lookAt(hrp.Position, lookAtPos)
+        end
+
+        local sPos, onScreen = camera:WorldToViewportPoint(target.Position)
+        if onScreen then
+            local mousePos = UserInputService:GetMouseLocation()
+            local deltaX = (sPos.X - mousePos.X) * state.aimbotConfig.smoothness
+            local deltaY = (sPos.Y - mousePos.Y) * state.aimbotConfig.smoothness
+
+            if typeof(mousemoverel) == "function" then
+                mousemoverel(deltaX, deltaY)
+            else
+                camera.CFrame = camera.CFrame:Lerp(CFrame.new(camera.CFrame.Position, target.Position), state.aimbotConfig.smoothness)
+            end
+        end
+    end
+end
+
+-- ==========================================
+-- RENDER LOOP
+-- ==========================================
+local lastRecoilCF = camera.CFrame
+local chinaHatAngle = 0
+local orbitAngle = 0
+local rainbowHue = 0
+local lastGhostTime = 0
+
+RunService.RenderStepped:Connect(function(dt)
+    if isKeyDownVK then
+        local m4 = isKeyDownVK(0x05) or false
+        if m4 and not lastM4State then
+            lastM4State = true
+            handleCustomButtonInput("MouseButton4")
+        elseif not m4 and lastM4State then
+            lastM4State = false
+        end
+
+        local m5 = isKeyDownVK(0x06) or false
+        if m5 and not lastM5State then
+            lastM5State = true
+            handleCustomButtonInput("MouseButton5")
+        elseif not m5 and lastM5State then
+            lastM5State = false
+        end
+
+        for stateKey, boundItem in pairs(keybinds) do
+            if boundItem == "MouseButton4" then heldBinds[stateKey] = m4 end
+            if boundItem == "MouseButton5" then heldBinds[stateKey] = m5 end
+        end
+    end
+
+    local char, hrp, hum = getCharacterElements()
+
+    if hum then
+        if state.speedhackActive then
+            hum.WalkSpeed = state.walkSpeedVal
+        end
+        if state.highJump then
+            hum.UseJumpPower = true
+            hum.JumpPower = state.jumpPowerVal
+        end
+    end
+
+    if state.platformActive and hrp then
+        if not active.platformPart or not active.platformPart.Parent then
+            local plat = Instance.new("Part")
+            plat.Name = "XenoPlatform"
+            plat.Size = Vector3.new(6, 0.8, 6)
+            plat.Anchored = true
+            plat.CanCollide = true
+            plat.Material = Enum.Material.Neon
+            plat.Color = themes[state.currentThemeIndex].Accent
+            plat.Transparency = 0.4
+            plat.Parent = Workspace
+            active.platformPart = plat
+            active.platformY = hrp.Position.Y - 3.2
+        end
+        if UserInputService:IsKeyDown(Enum.KeyCode.Space) then
+            active.platformY = active.platformY + (16 * dt)
+        elseif UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) or UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then
+            active.platformY = active.platformY - (16 * dt)
+        end
+        active.platformPart.Color = themes[state.currentThemeIndex].Accent
+        active.platformPart.CFrame = CFrame.new(hrp.Position.X, active.platformY, hrp.Position.Z)
+    end
+
+    if state.chinaHat and char and char:FindFirstChild("Head") then
+        local head = char.Head
+        if not active.chinaHatPart or not active.chinaHatPart.Parent then
+            local hat = Instance.new("Part")
+            hat.Size = Vector3.new(3.2, 0.6, 3.2)
+            hat.CanCollide = false
+            hat.Anchored = true
+            hat.Material = Enum.Material.Neon
+            hat.Color = themes[state.currentThemeIndex].Accent
+            hat.Transparency = 0.3
+            local mesh = Instance.new("SpecialMesh", hat)
+            mesh.MeshType = Enum.MeshType.FileMesh
+            mesh.MeshId = "rbxassetid://1033714"
+            mesh.Scale = Vector3.new(3.2, 1.2, 3.2)
+            hat.Parent = Workspace
+            active.chinaHatPart = hat
+        end
+        chinaHatAngle = (chinaHatAngle + dt * 110) % 360
+        active.chinaHatPart.Color = themes[state.currentThemeIndex].Accent
+        active.chinaHatPart.CFrame = CFrame.new(head.Position + Vector3.new(0, 1.3, 0)) * CFrame.Angles(0, math.rad(chinaHatAngle), math.rad(10))
+    end
+
+    if state.ghostTrail and hrp and hrp.AssemblyLinearVelocity.Magnitude > 3 then
+        if os.clock() - lastGhostTime > 0.08 then
+            lastGhostTime = os.clock()
+            for _, part in ipairs(char:GetChildren()) do
+                if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" and part.Transparency < 1 then
+                    local ghost = Instance.new("Part")
+                    ghost.Size = part.Size
+                    ghost.CFrame = part.CFrame
+                    ghost.Anchored = true
+                    ghost.CanCollide = false
+                    ghost.Material = Enum.Material.Neon
+                    ghost.Color = themes[state.currentThemeIndex].Accent
+                    ghost.Transparency = 0.5
+                    ghost.Parent = Workspace
+                    TweenService:Create(ghost, TweenInfo.new(0.4), {Transparency = 1, Size = ghost.Size * 0.8}):Play()
+                    task.delay(0.45, function() ghost:Destroy() end)
+                end
+            end
+        end
+    end
+
+    if state.orbitSpheres and hrp then
+        if #active.orbitParts == 0 then
+            for i = 1, 3 do
+                local orb = Instance.new("Part")
+                orb.Size = Vector3.new(0.8, 0.8, 0.8)
+                orb.Shape = Enum.PartType.Ball
+                orb.Material = Enum.Material.Neon
+                orb.Color = themes[state.currentThemeIndex].Accent
+                orb.Anchored = true
+                orb.CanCollide = false
+                orb.Parent = Workspace
+                table.insert(active.orbitParts, orb)
+            end
+        end
+        orbitAngle = orbitAngle + (dt * 3.2)
+        for i, orb in ipairs(active.orbitParts) do
+            local off = orbitAngle + ((i - 1) * (math.pi * 2 / #active.orbitParts))
+            local x = math.cos(off) * 4.2
+            local z = math.sin(off) * 4.2
+            local y = math.sin(off * 2) * 1.2
+            orb.Color = themes[state.currentThemeIndex].Accent
+            orb.CFrame = CFrame.new(hrp.Position + Vector3.new(x, y, z))
+        end
+    end
+
+    if state.rainbowChar and char then
+        rainbowHue = (rainbowHue + (dt * 0.35)) % 1
+        local col = Color3.fromHSV(rainbowHue, 0.8, 1)
+        for _, p in ipairs(char:GetChildren()) do
+            if p:IsA("BasePart") and p.Name ~= "HumanoidRootPart" then
+                p.Color = col
+                p.Material = Enum.Material.Neon
+            end
+        end
+    end
+
+    if state.flying and active.bodyVelocity and active.bodyGyro then
+        local moveDirection = Vector3.new(0, 0, 0)
+        if UserInputService:IsKeyDown(Enum.KeyCode.W) then moveDirection = moveDirection + camera.CFrame.LookVector end
+        if UserInputService:IsKeyDown(Enum.KeyCode.S) then moveDirection = moveDirection - camera.CFrame.LookVector end
+        if UserInputService:IsKeyDown(Enum.KeyCode.A) then moveDirection = moveDirection - camera.CFrame.RightVector end
+        if UserInputService:IsKeyDown(Enum.KeyCode.D) then moveDirection = moveDirection + camera.CFrame.RightVector end
+        if UserInputService:IsKeyDown(Enum.KeyCode.Z) then moveDirection = moveDirection + Vector3.new(0, 1, 0) end
+        if UserInputService:IsKeyDown(Enum.KeyCode.X) then moveDirection = moveDirection - Vector3.new(0, 1, 0) end
+
+        active.bodyVelocity.Velocity = moveDirection.Magnitude > 0 and moveDirection.Unit * state.flySpeed or Vector3.new(0, 0, 0)
+        active.bodyGyro.CFrame = camera.CFrame
+    end
+
+    if state.vehicleFlying and active.vehicleBV and active.vehicleBG and hum and hum.SeatPart then
+        local moveDirection = Vector3.new(0, 0, 0)
+        if UserInputService:IsKeyDown(Enum.KeyCode.W) then moveDirection = moveDirection + camera.CFrame.LookVector end
+        if UserInputService:IsKeyDown(Enum.KeyCode.S) then moveDirection = moveDirection - camera.CFrame.LookVector end
+        if UserInputService:IsKeyDown(Enum.KeyCode.A) then moveDirection = moveDirection - camera.CFrame.RightVector end
+        if UserInputService:IsKeyDown(Enum.KeyCode.D) then moveDirection = moveDirection + camera.CFrame.RightVector end
+        if UserInputService:IsKeyDown(Enum.KeyCode.Space) then moveDirection = moveDirection + Vector3.new(0, 1, 0) end
+        if UserInputService:IsKeyDown(Enum.KeyCode.LeftControl) then moveDirection = moveDirection - Vector3.new(0, 1, 0) end
+
+        active.vehicleBV.Velocity = moveDirection.Magnitude > 0 and moveDirection.Unit * (state.flySpeed * 1.5) or Vector3.new(0, 0, 0)
+        active.vehicleBG.CFrame = camera.CFrame
+    end
+
+    if state.carSpeedActive and hum and hum.SeatPart then
+        local seat = hum.SeatPart
+        if UserInputService:IsKeyDown(Enum.KeyCode.W) then
+            seat.AssemblyLinearVelocity = seat.CFrame.LookVector * 140
+        end
+    end
+
+    if state.rivalsThirdPerson and char and hrp then
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+                part.LocalTransparencyModifier = 0
+            end
+        end
+        local cameraRot = camera.CFrame - camera.CFrame.Position
+        local backOffset = (cameraRot * CFrame.new(0, 2, 9)).Position
+        camera.CFrame = CFrame.new(hrp.Position + backOffset) * cameraRot
+    end
+
+    runAimbot()
+
+    if state.rivalsNoRecoil and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+        local rx, _, _ = camera.CFrame:ToOrientation()
+        local lrx, _, _ = lastRecoilCF:ToOrientation()
+        local pitch = rx - lrx
+        if pitch > 0.0005 then
+            camera.CFrame = camera.CFrame * CFrame.Angles(-pitch * 0.95, 0, 0)
+        end
+    end
+    lastRecoilCF = camera.CFrame
+
+    if state.rivalsHitboxActive then
+        for _, p in ipairs(Players:GetPlayers()) do
+            if isEnemy(p) and p.Character then
+                local head = p.Character:FindFirstChild("Head")
+                if head and head:IsA("BasePart") then
+                    head.Size = Vector3.new(config.rivalsHitboxSize, config.rivalsHitboxSize, config.rivalsHitboxSize)
+                    head.Transparency = 0.5
+                    head.CanCollide = false
+                end
+            end
+        end
+    end
+
+    if state.rivalsTriggerbot then
+        local mouseTarget = player:GetMouse().Target
+        if mouseTarget and mouseTarget.Parent then
+            local p = Players:GetPlayerFromCharacter(mouseTarget.Parent) or Players:GetPlayerFromCharacter(mouseTarget.Parent.Parent)
+            if p and isEnemy(p) and p.Character then
+                local eHum = p.Character:FindFirstChildOfClass("Humanoid")
+                if eHum and eHum.Health > 0 then
+                    if not (state.triggerKatanaCheck and hasKatanaEquipped(p.Character)) then
+                        if state.triggerDelay > 0 then task.wait(state.triggerDelay) end
+                        VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 0)
+                        task.wait(0.01)
+                        VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 0)
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- ==========================================
+-- ПЕРЕТАСКИВАНИЕ ОКНА
+-- ==========================================
+local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
+ui.topBar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = ui.mainFrame.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then dragging = false end
+        end)
+    end
+end)
+
+ui.topBar.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+        dragInput = input
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if input == dragInput and dragging then
+        local delta = input.Position - dragStart
+        ui.mainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        ui.shadow.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X - 8, startPos.Y.Scale, startPos.Y.Offset + delta.Y - 8)
+    end
+end)
+
+-- ==========================================
+-- СЛАЙДЕРЫ: ПЕРЕТАСКИВАНИЕ
+-- ==========================================
+UserInputService.InputChanged:Connect(function(input)
+    if sliderDrag and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        sliderDrag(input.Position.X)
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        sliderDrag = nil
+    end
+end)
+
+-- ==========================================
+-- ОБРАБОТКА КЛАВИШ
+-- ==========================================
+UserInputService.InputBegan:Connect(function(input, processed)
+    if input.KeyCode == Enum.KeyCode.Insert and not processed then
+        ui.mainFrame.Visible = not ui.mainFrame.Visible
+        ui.shadow.Visible = ui.mainFrame.Visible
+        return
+    end
+
+    if waitingForBindKey then
+        local targetKey = waitingForBindKey
+        local bindBtn = ui.bindButtons[targetKey]
+
+        if input.UserInputType == Enum.UserInputType.Keyboard then
+            if input.KeyCode == Enum.KeyCode.Escape or input.KeyCode == Enum.KeyCode.Backspace then
+                keybinds[targetKey] = nil
+                if bindBtn then
+                    bindBtn.Text = "[-]"
+                    bindBtn.TextColor3 = themes[state.currentThemeIndex].SubText
+                end
+            else
+                keybinds[targetKey] = input.KeyCode
+                if bindBtn then
+                    bindBtn.Text = getBindLabel(input.KeyCode)
+                    bindBtn.TextColor3 = themes[state.currentThemeIndex].SubText
+                end
+            end
+            waitingForBindKey = nil
+            return
+        end
+
+        if input.UserInputType == Enum.UserInputType.MouseButton2 or input.UserInputType == Enum.UserInputType.MouseButton3 then
+            keybinds[targetKey] = input.UserInputType
+            if bindBtn then
+                bindBtn.Text = getBindLabel(input.UserInputType)
+                bindBtn.TextColor3 = themes[state.currentThemeIndex].SubText
+            end
+            waitingForBindKey = nil
+            return
+        end
+    end
+
+    for stateKey, boundItem in pairs(keybinds) do
+        if boundItem and (boundItem == input.KeyCode or boundItem == input.UserInputType) then
+            heldBinds[stateKey] = true
+        end
+    end
+
+    if processed then return end
+
+    for stateKey, boundItem in pairs(keybinds) do
+        if boundItem and stateKey ~= "rivalsAimbot" then
+            if typeof(boundItem) == "EnumItem" then
+                if boundItem.EnumType == Enum.KeyCode and input.KeyCode == boundItem then
+                    toggleFeature(stateKey)
+                    break
+                elseif boundItem.EnumType == Enum.UserInputType and input.UserInputType == boundItem then
+                    toggleFeature(stateKey)
+                    break
+                end
+            end
+        end
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    for stateKey, boundItem in pairs(keybinds) do
+        if boundItem and (boundItem == input.KeyCode or boundItem == input.UserInputType) then
+            heldBinds[stateKey] = false
+        end
+    end
+end)
+
+applyTheme()
+notify("Xeno Hub Pro загружен  •  Insert — скрыть / показать меню", nil, 4, "ui_welcome")
